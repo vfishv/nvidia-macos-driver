@@ -455,13 +455,32 @@ fn parse_call_args(args_str: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
+fn value_token_start(toks: &[&str]) -> Option<usize> {
+    let n = toks.len();
+    if n == 0 {
+        return None;
+    }
+    let last = toks[n - 1];
+    if last.starts_with('(') && last.ends_with(')') {
+        if n >= 3 && toks[n - 3] == "getelementptr" && toks[n - 2] == "inbounds" {
+            return Some(n - 3);
+        }
+        if n >= 2
+            && matches!(
+                toks[n - 2],
+                "splat" | "bitcast" | "inttoptr" | "ptrtoint" | "addrspacecast" | "getelementptr"
+            )
+        {
+            return Some(n - 2);
+        }
+    }
+    Some(n - 1)
+}
+
 fn arg_value_token(chunk: &str) -> Option<String> {
     let toks = super::lex::split_top_level_whitespace(chunk);
-    let last = *toks.last()?;
-    if last.starts_with('%') {
-        return Some(last.to_string());
-    }
-    Some(last.to_string())
+    let start = value_token_start(&toks)?;
+    Some(toks[start..].join(" "))
 }
 
 fn strip_leading_word<'a>(s: &'a str, words: &[&str]) -> &'a str {
@@ -1149,7 +1168,7 @@ fn inline_one(
     // predecessor are relabelled wherever they are, including loop headers above the call (a loop whose body was a
     // call kept its back-edge value under the old label, the emitter dropped it, and the loop never advanced: Blender
     // Eevee's light loop hung the GPU). The call's own block keeps its label for the lines before the call.
-    let before: Vec<String> = body[..idx]
+    let mut before: Vec<String> = body[..idx]
         .iter()
         .map(|l| relabel_phi_preds(l, bcall_label.as_deref(), &cont_label))
         .collect();
@@ -1160,12 +1179,8 @@ fn inline_one(
         .map(|l| relabel_phi_preds(l, bcall_label.as_deref(), &cont_label))
         .collect();
 
-    let mut new_body: Vec<String> = Vec::with_capacity(body.len() + renamed.len() + 4);
-    new_body.extend(before);
     let call_indent = leading_ws(&body[idx]);
-    new_body.push(format!("{call_indent}br label %{entry_target}"));
-    new_body.extend(renamed);
-    new_body.push(format!("{cont_label}:"));
+    let mut return_phi_line: Option<String> = None;
     if let Some(result) = &call.result {
         let non_void: Vec<&(String, String)> =
             returns.iter().filter(|(v, _)| !v.is_empty()).collect();
@@ -1175,6 +1190,11 @@ fn inline_one(
         if non_void.len() == 1 {
             let mut return_value = HashMap::default();
             return_value.insert(result.clone(), non_void[0].0.clone());
+            // A dominated block (such as a loop-exit critical edge) can appear textually
+            // before the block containing the call, so rewrite uses in both halves.
+            for line in &mut before {
+                *line = rename_line(line, &return_value, &HashMap::default());
+            }
             for line in &mut after_relabeled {
                 *line = rename_line(line, &return_value, &HashMap::default());
             }
@@ -1191,11 +1211,19 @@ fn inline_one(
                 .iter()
                 .map(|(v, blk)| format!("[ {v}, %{blk} ]"))
                 .collect();
-            new_body.push(format!(
+            return_phi_line = Some(format!(
                 "{call_indent}{result} = phi {ret_ty} {}",
                 arms.join(", ")
             ));
         }
+    }
+    let mut new_body: Vec<String> = Vec::with_capacity(body.len() + renamed.len() + 4);
+    new_body.extend(before);
+    new_body.push(format!("{call_indent}br label %{entry_target}"));
+    new_body.extend(renamed);
+    new_body.push(format!("{cont_label}:"));
+    if let Some(phi_line) = return_phi_line {
+        new_body.push(phi_line);
     }
     new_body.extend(after_relabeled);
 
@@ -1240,18 +1268,22 @@ fn inline_single_block_leaf(
         replacement.push(rename_line(line, &value_map, &HashMap::default()));
     }
     let returned = returned?;
+    let mut before = body[..idx].to_vec();
     let mut after = body[idx + 1..].to_vec();
     if let Some(result) = &call.result {
         if returned.is_empty() {
             return None;
         }
         let result_map = crate::fxhash::map_from([(result.clone(), returned)]);
+        for line in &mut before {
+            *line = rename_line(line, &result_map, &HashMap::default());
+        }
         for line in &mut after {
             *line = rename_line(line, &result_map, &HashMap::default());
         }
     }
     let mut new_body = Vec::with_capacity(body.len() + replacement.len());
-    new_body.extend_from_slice(&body[..idx]);
+    new_body.extend(before);
     new_body.extend(replacement);
     new_body.extend(after);
     Some(new_body)
@@ -1296,11 +1328,12 @@ fn parse_ret(line: &str) -> Option<RetKind> {
         return Some(RetKind::Void);
     }
     let toks = super::lex::split_top_level_whitespace(rest);
-    if toks.len() < 2 {
+    let start = value_token_start(&toks)?;
+    if start == 0 {
         return None;
     }
-    let val = (*toks.last()?).to_string();
-    let ty = toks[..toks.len() - 1].join(" ");
+    let val = toks[start..].join(" ");
+    let ty = toks[..start].join(" ");
     Some(RetKind::Value(ty, val))
 }
 
@@ -1687,6 +1720,70 @@ define float @main(float %0, float %1, float %2, float %3, float %4, float %5, f
         assert!(
             !out.contains("phi fast fastcc"),
             "cc/fast-math leaked into phi type:\n{out}"
+        );
+    }
+
+    #[test]
+    fn splat_constant_arguments_and_returns_are_preserved_when_inlining() {
+        let src = "\
+define internal fastcc <3 x float> @helper(<3 x float> %a, <3 x float> %b) {
+entry:
+  %v = shufflevector <3 x float> %a, <3 x float> poison, <4 x i32> <i32 0, i32 1, i32 2, i32 poison>
+  %cmp = fcmp fast oeq <3 x float> %b, splat (float 1.000000e+00)
+  ret <3 x float> splat (float 2.000000e+00)
+}
+define <3 x float> @main() {
+entry:
+  %r = tail call fastcc <3 x float> @helper(<3 x float> splat (float 5.001000e-01), <3 x float> splat (float 1.000000e+00))
+  ret <3 x float> %r
+}
+";
+        let out = inline_nonrecursive_internal_calls(src);
+        assert!(
+            !out.contains("call fastcc"),
+            "helper call not inlined:\n{out}"
+        );
+        assert!(
+            out.contains("shufflevector <3 x float> splat (float 5.001000e-01), <3 x float> poison"),
+            "splat argument was truncated during inlining:\n{out}"
+        );
+        assert!(
+            out.contains("fcmp fast oeq <3 x float> splat (float 1.000000e+00), splat (float 1.000000e+00)"),
+            "splat argument in fcmp was truncated during inlining:\n{out}"
+        );
+        assert!(
+            out.contains("ret <3 x float> splat (float 2.000000e+00)"),
+            "splat return value was truncated during inlining:\n{out}"
+        );
+    }
+
+    #[test]
+    fn single_return_inlining_rewrites_uses_in_earlier_textual_blocks() {
+        let src = "\
+define internal i32 @callee(i32 %x) {
+entry:
+  %y = add i32 %x, 1
+  ret i32 %y
+}
+define i32 @main(i32 %a) {
+entry:
+  br label %body
+exit:
+  %z = mul i32 %call8, 2
+  ret i32 %z
+body:
+  %call8 = call i32 @callee(i32 %a)
+  br label %exit
+}
+";
+        let out = inline_nonrecursive_internal_calls(src);
+        assert!(
+            !out.contains("%call8"),
+            "use in textually earlier block was left un-rewritten:\n{out}"
+        );
+        assert!(
+            out.contains("%z = mul i32 %.inl0.y, 2"),
+            "earlier block use did not receive inlined return value:\n{out}"
         );
     }
 

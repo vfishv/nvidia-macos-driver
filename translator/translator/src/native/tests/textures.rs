@@ -153,6 +153,48 @@ fn native_unsigned_texture_fetch_max_uses_scalar_atomic_image_format() {
 }
 
 #[test]
+fn native_texture_2d_array_atomic_with_offset_and_splat_value() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+
+define void @textureArrayAtomic(<2 x i32> %coord, ptr addrspace(1) %image) {
+entry:
+  %a = tail call <4 x i32> @air.atomic_fetch_add_explicit_texture_2d_array.u.v4i32(ptr addrspace(1) %image, <2 x i32> %coord, i32 2, <2 x i32> <i32 1, i32 0>, <4 x i32> splat (i32 1), i32 0, i32 3)
+  %b = tail call <4 x i32> @air.atomic_fetch_min_explicit_texture_2d_array.u.v4i32(ptr addrspace(1) %image, <2 x i32> %coord, i32 2, <2 x i32> zeroinitializer, <4 x i32> %a, i32 0, i32 3)
+  ret void
+}
+
+declare <4 x i32> @air.atomic_fetch_add_explicit_texture_2d_array.u.v4i32(ptr addrspace(1), <2 x i32>, i32, <2 x i32>, <4 x i32>, i32, i32)
+declare <4 x i32> @air.atomic_fetch_min_explicit_texture_2d_array.u.v4i32(ptr addrspace(1), <2 x i32>, i32, <2 x i32>, <4 x i32>, i32, i32)
+
+!air.kernel = !{!0}
+!0 = !{ptr @textureArrayAtomic, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"coord"}
+!4 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.arg_type_name", !"texture2d_array<uint, read_write>", !"air.arg_name", !"image"}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_native_texture_array_atomic_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    assert!(asm.contains("R32ui"), "{asm}");
+    assert!(asm.contains("OpImageTexelPointer"), "{asm}");
+    assert!(asm.contains("OpAtomicIAdd"), "{asm}");
+    assert!(asm.contains("OpAtomicUMin"), "{asm}");
+    if std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    }
+}
+
+#[test]
 fn runtime_storage_image_atomic_requires_scalar_format_and_host_support() {
     let tmp = std::env::temp_dir().join(format!(
         "metal2vulkan_runtime_storage_atomic_{}",

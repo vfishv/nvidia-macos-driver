@@ -3435,6 +3435,71 @@ declare void @llvm.memcpy.p0.p1.i64(ptr, ptr addrspace(1), i64, i1)
 }
 
 #[test]
+fn native_leaf_memcpy_recovers_local_pointer_field_struct_tail() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+%Ctx = type { ptr addrspace(2), ptr addrspace(1) }
+%Tail = type { <4 x float>, [3 x float], i32, <2 x i32> }
+
+define void @copyTail(ptr addrspace(2) align 16 dereferenceable(40) %in_buf, ptr addrspace(1) align 16 dereferenceable(40) %out_buf) {
+entry:
+  %ctx = alloca %Ctx, align 8
+  %p0 = getelementptr inbounds %Ctx, ptr %ctx, i64 0, i32 0
+  store ptr addrspace(2) %in_buf, ptr %p0, align 8
+  %p1 = getelementptr inbounds %Ctx, ptr %ctx, i64 0, i32 1
+  store ptr addrspace(1) %out_buf, ptr %p1, align 8
+  call fastcc void @helper(ptr nonnull %ctx)
+  ret void
+}
+
+define internal fastcc void @helper(ptr %this) {
+entry:
+  %in_slot = getelementptr inbounds %Ctx, ptr %this, i64 0, i32 0
+  %src = load ptr addrspace(2), ptr %in_slot, align 8
+  %out_slot = getelementptr inbounds %Ctx, ptr %this, i64 0, i32 1
+  %dst = load ptr addrspace(1), ptr %out_slot, align 8
+  %src_f0 = getelementptr inbounds %Tail, ptr addrspace(2) %src, i64 0, i32 0
+  %v0 = load <4 x float>, ptr addrspace(2) %src_f0, align 16
+  %dst_f0 = getelementptr inbounds %Tail, ptr addrspace(1) %dst, i64 0, i32 0
+  store <4 x float> %v0, ptr addrspace(1) %dst_f0, align 16
+  %src_tail = getelementptr inbounds %Tail, ptr addrspace(2) %src, i64 0, i32 1
+  %src_cast = bitcast ptr addrspace(2) %src_tail to ptr addrspace(2)
+  %dst_tail = getelementptr inbounds %Tail, ptr addrspace(1) %dst, i64 0, i32 1
+  %dst_cast = bitcast ptr addrspace(1) %dst_tail to ptr addrspace(1)
+  call void @llvm.memcpy.p1.p2.i64(ptr addrspace(1) noundef align 16 dereferenceable(24) %dst_cast, ptr addrspace(2) noundef align 16 dereferenceable(24) %src_cast, i64 24, i1 false)
+  ret void
+}
+
+declare void @llvm.memcpy.p1.p2.i64(ptr addrspace(1), ptr addrspace(2), i64, i1)
+
+!air.kernel = !{!0}
+!0 = !{ptr @copyTail, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.buffer_size", i32 40, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !5, !"air.arg_type_size", i32 40, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"Tail", !"air.arg_name", !"in_buf"}
+!4 = !{i32 1, !"air.buffer", !"air.buffer_size", i32 40, !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.struct_type_info", !5, !"air.arg_type_size", i32 40, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"Tail", !"air.arg_name", !"out_buf"}
+!5 = !{i32 0, i32 16, i32 0, !"float4", !"f0", i32 16, i32 12, i32 0, !"packed_float3", !"f1", i32 28, i32 4, i32 0, !"uint", !"f2", i32 32, i32 8, i32 0, !"uint2", !"f3"}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_native_leaf_memcpy_field_tail_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    assert!(!asm.contains("llvm.memcpy"), "{asm}");
+    assert!(!asm.contains("OpCopyMemory"), "{asm}");
+    assert!(asm.contains("StorageBuffer"), "{asm}");
+    if std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    }
+}
+
+#[test]
 fn native_char_buffer_struct_array_stores_lower_as_raw_words() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"

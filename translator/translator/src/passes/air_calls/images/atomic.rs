@@ -31,12 +31,6 @@ pub(in crate::passes) fn lower_atomic_texture(
         (None, 1usize)
     };
     let after_coord = coord_at + 1 + layer_n;
-    let value_at = match op.as_str() {
-        "store" => value_at,
-        "load" => None,
-        "compare_exchange_weak" => Some(after_coord + 1),
-        _ => Some(after_coord),
-    };
     let min_args = match op.as_str() {
         "load" => after_coord + 2,
         "store" => after_coord + 2,
@@ -49,6 +43,15 @@ pub(in crate::passes) fn lower_atomic_texture(
             args.len()
         ));
     }
+    let has_offset = args.len() == min_args + 1;
+    let offset_at = has_offset.then_some(after_coord);
+    let after_offset = after_coord + usize::from(has_offset);
+    let value_at = match op.as_str() {
+        "store" => value_at,
+        "load" => None,
+        "compare_exchange_weak" => Some(after_offset + 1),
+        _ => Some(after_offset),
+    };
     let mut image = resolve_image_value(ctx, args[0]);
     if !image_is_storage(ctx, image) {
         image = recovered_image_for_private_operand(ctx, image, name, ImageOperandUse::Storage)
@@ -77,7 +80,9 @@ pub(in crate::passes) fn lower_atomic_texture(
     };
     let mut out = Vec::new();
     let layer = arrayed.then(|| args[coord_at + 1]);
-    let coord = build_fetch_coord(ctx, dim, arrayed, args[coord_at], layer, &mut out)?;
+    let offset = offset_at.map(|idx| args[idx]);
+    let coord =
+        build_fetch_coord_with_offset(ctx, dim, arrayed, args[coord_at], layer, offset, &mut out)?;
     let uint = ctx.ty_uint();
     let elem = if signed { ctx.ty_sint() } else { uint };
     let lane0t =
@@ -190,8 +195,8 @@ pub(in crate::passes) fn lower_atomic_texture(
         "compare_exchange_weak" => {
             let res = res.ok_or_else(|| format!("{name} has no result"))?;
             let rty = rty.ok_or_else(|| format!("{name} has no result type"))?;
-            let expected_ptr = args[after_coord];
-            let expected_ty = value_result_type(ctx, args[value_at.unwrap_or(after_coord + 1)])
+            let expected_ptr = args[after_offset];
+            let expected_ty = value_result_type(ctx, args[value_at.unwrap_or(after_offset + 1)])
                 .ok_or_else(|| format!("{name} desired value untyped"))?;
             let loaded = ctx.module.fresh_id();
             out.push(Instruction::new(
@@ -201,7 +206,7 @@ pub(in crate::passes) fn lower_atomic_texture(
                 vec![Operand::IdRef(expected_ptr)],
             ));
             let comparator = lane0t(ctx, &mut out, loaded, expected_ty)?;
-            let desired = lane0(ctx, &mut out, args[value_at.unwrap_or(after_coord + 1)])?;
+            let desired = lane0(ctx, &mut out, args[value_at.unwrap_or(after_offset + 1)])?;
             let found = ctx.module.fresh_id();
             out.push(Instruction::new(
                 Op::AtomicCompareExchange,
@@ -273,7 +278,7 @@ pub(in crate::passes) fn lower_atomic_texture(
                     ))
                 }
             };
-            let value = lane0(ctx, &mut out, args[value_at.unwrap_or(after_coord)])?;
+            let value = lane0(ctx, &mut out, args[value_at.unwrap_or(after_offset)])?;
             let found = ctx.module.fresh_id();
             out.push(Instruction::new(
                 opcode,

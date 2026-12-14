@@ -104,7 +104,34 @@ pub(in crate::passes) fn build_fetch_coord(
     layer: Option<Word>,
     out: &mut Vec<Instruction>,
 ) -> Result<Word, String> {
-    let (coord32, coord_ty) = coerce_image_coord32_typed(ctx, coord, out, "air.read_texture")?;
+    build_fetch_coord_with_offset(ctx, dim, arrayed, coord, layer, None, out)
+}
+
+pub(in crate::passes) fn build_fetch_coord_with_offset(
+    ctx: &mut Ctx,
+    dim: Dim,
+    arrayed: bool,
+    coord: Word,
+    layer: Option<Word>,
+    offset: Option<Word>,
+    out: &mut Vec<Instruction>,
+) -> Result<Word, String> {
+    let (mut coord32, coord_ty) = coerce_image_coord32_typed(ctx, coord, out, "air.read_texture")?;
+    if let Some(offset) = offset {
+        let (off32, off_ty) =
+            coerce_image_coord32_typed(ctx, offset, out, "texture atomic offset")?;
+        if off_ty != coord_ty {
+            return Err("texture atomic coordinate and offset shapes differ".into());
+        }
+        let added = ctx.module.fresh_id();
+        out.push(Instruction::new(
+            Op::IAdd,
+            Some(coord_ty),
+            Some(added),
+            vec![Operand::IdRef(coord32), Operand::IdRef(off32)],
+        ));
+        coord32 = added;
+    }
     if dim == Dim::DimCube && !arrayed && layer.is_some() {
         let face = layer.ok_or("air.read_texture: cube face layer missing")?;
         let face32 = coerce_image_coord32(ctx, face, out, "air.write_texture cube face")?;

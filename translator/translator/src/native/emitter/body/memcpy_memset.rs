@@ -1643,23 +1643,28 @@ impl Emitter {
             }
         }
         staged_emit(instructions, |instructions| {
-            let Some((dst_base, dst_storage, dst_agg, dst_start)) =
+            let Some((dst_base, dst_storage, dst_agg, dst_start, dst_offset_root)) =
                 self.leaf_memcpy_side(dst, len, instructions)?
             else {
                 return Ok(false);
             };
-            let Some((src_base, src_storage, src_agg, src_start)) =
+            let Some((src_base, src_storage, src_agg, src_start, src_offset_root)) =
                 self.leaf_memcpy_side(src, len, instructions)?
             else {
                 return Ok(false);
             };
-            if [dst_storage, src_storage].iter().any(|storage| {
-                matches!(
-                    storage,
-                    StorageClass::PhysicalStorageBuffer | StorageClass::Private
-                )
-            }) {
-                return Ok(false);
+            let is_recoverable_field_load = |id: Word| {
+                self.emit_sidecar
+                    .local_pointer_field_loads
+                    .iter()
+                    .any(|fact| fact.id == id)
+            };
+            for (storage, base) in [(dst_storage, dst_base), (src_storage, src_base)] {
+                match storage {
+                    StorageClass::PhysicalStorageBuffer => return Ok(false),
+                    StorageClass::Private if !is_recoverable_field_load(base) => return Ok(false),
+                    _ => {}
+                }
             }
             let mut dst_leaves = Vec::new();
             let mut src_leaves = Vec::new();
@@ -1692,13 +1697,31 @@ impl Emitter {
                     return Ok(false);
                 }
             }
-            for ((_, dst_path, dst_ty), (_, src_path, src_ty)) in
+            for ((dst_off, dst_path, dst_ty), (src_off, src_path, src_ty)) in
                 dst_leaves.iter().zip(src_leaves.iter())
             {
                 let src_ptr =
                     self.emit_leaf_chain(src_base, src_storage, src_path, src_ty, instructions)?;
+                if let Some(root) = src_offset_root {
+                    self.emit_sidecar.buffer_access_offsets.push(
+                        crate::emit_sidecar::BufferAccessOffset {
+                            id: src_ptr,
+                            root,
+                            byte_offset: *src_off,
+                        },
+                    );
+                }
                 let dst_ptr =
                     self.emit_leaf_chain(dst_base, dst_storage, dst_path, dst_ty, instructions)?;
+                if let Some(root) = dst_offset_root {
+                    self.emit_sidecar.buffer_access_offsets.push(
+                        crate::emit_sidecar::BufferAccessOffset {
+                            id: dst_ptr,
+                            root,
+                            byte_offset: *dst_off,
+                        },
+                    );
+                }
                 let src_ty_id = self.type_id(src_ty)?;
                 let mut value = self.fresh();
                 instructions.push(Self::inst(
@@ -1734,7 +1757,7 @@ impl Emitter {
         ptr: &TypedValue,
         len: u64,
         instructions: &mut Vec<Instruction>,
-    ) -> Result<Option<(Word, StorageClass, LlType, u64)>, String> {
+    ) -> Result<Option<(Word, StorageClass, LlType, u64, Option<Word>)>, String> {
         let LlType::Ptr(addrspace) = self.resolve_type(&ptr.ty)? else {
             return Ok(None);
         };
@@ -1748,7 +1771,8 @@ impl Emitter {
             {
                 let storage = self.pointer_storage_for(&ptr.value, addrspace)?;
                 let base = self.value_id(&ptr.value, &ptr.ty)?;
-                return Ok(Some((base, storage, pointee, 0)));
+                let offset_root = matches!(addrspace, 1 | 2).then_some(base);
+                return Ok(Some((base, storage, pointee, 0, offset_root)));
             }
         }
         let LlValue::Local(name) = &ptr.value else {
@@ -1778,10 +1802,21 @@ impl Emitter {
             return Ok(None);
         }
         let storage = self.pointer_storage_for(&ptr.value, provenance.addrspace)?;
+        let spirv_indices = gep_spirv_indices(parent_indices)?;
+        if spirv_indices.is_empty() {
+            let offset_root = matches!(provenance.addrspace, 1 | 2).then_some(provenance.root);
+            return Ok(Some((
+                provenance.root,
+                storage,
+                parent,
+                start,
+                offset_root,
+            )));
+        }
         let ptr_ty = self.ptr_type_id(storage, &parent)?;
         let result = self.fresh();
         let mut ops = vec![Operand::IdRef(provenance.root)];
-        for idx in gep_spirv_indices(parent_indices)? {
+        for idx in spirv_indices {
             ops.push(Operand::IdRef(self.value_id(&idx.value, &idx.ty)?));
         }
         let root_is_param = self.param_values.iter().any(|param| {
@@ -1803,7 +1838,7 @@ impl Emitter {
             Some(result),
             ops,
         ));
-        Ok(Some((result, storage, parent, start)))
+        Ok(Some((result, storage, parent, start, None)))
     }
 
     fn collect_memcpy_leaves(
