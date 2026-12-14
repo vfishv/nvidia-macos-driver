@@ -2,7 +2,8 @@ use crate::buffer_addresses::TABLE_BINDING;
 use rspirv::{binary::Assemble, dr::{Instruction, Operand}, spirv::*};
 use std::collections::{HashMap, HashSet};
 
-pub const TABLE_ENTRIES: u32 = 64;
+// 2 * NVMTL_NBUF (64) buffer/self-pointer entries + NVMTL_NTEX (128) bindless texture index entries = 192 (1536 B).
+pub const TABLE_ENTRIES: u32 = 192;
 
 fn id(o: &Operand) -> Option<u32> { if let Operand::IdRef(v) = o { Some(*v) } else { None } }
 

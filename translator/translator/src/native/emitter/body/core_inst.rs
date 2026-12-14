@@ -2333,6 +2333,23 @@ impl Emitter {
                 return Ok(());
             }
             if self.unmodeled_pointers.contains(ptr_name) {
+                let recoverable_field_base = !matches!(result_ty, LlType::Ptr(_))
+                    && self.values.get(ptr_name).is_some_and(|(id, _)| {
+                        self.emit_sidecar
+                            .local_pointer_field_loads
+                            .iter()
+                            .any(|fact| fact.id == *id)
+                    });
+                if recoverable_field_base {
+                    let ptr = self.value_id_in(&load.ptr.value, &load.ptr.ty, instructions)?;
+                    instructions.push(Self::inst(
+                        Op::Load,
+                        Some(result_type),
+                        Some(result),
+                        vec![Operand::IdRef(ptr)],
+                    ));
+                    return Ok(());
+                }
                 if let LlType::Ptr(addrspace) = result_ty {
                     self.define_unmodeled_byte_pointer_value(&name, addrspace)?;
                 } else {
