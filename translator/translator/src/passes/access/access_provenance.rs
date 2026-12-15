@@ -137,6 +137,7 @@ pub(in crate::passes) fn recover_inlined_local_pointer_fields(ctx: &mut Ctx, ent
         }
     }
     if !replacements.is_empty() {
+        rewrite_recovered_pointer_bitcast_accesses(ctx, entry_idx, &replacements);
         let replacement_map = replacements.iter().copied().collect();
         ctx.emit_sidecar.remap_ids(&replacement_map);
         let func = &mut ctx.module.functions[entry_idx];
@@ -592,6 +593,7 @@ pub(in crate::passes) fn recover_unique_local_pointer_field_loads(ctx: &mut Ctx,
             _ => None,
         })
         .collect::<Vec<_>>();
+    rewrite_recovered_pointer_bitcast_accesses(ctx, entry_idx, &replacements);
     for (from, to) in replacements {
         replace_id_in_function(&mut ctx.module.functions[entry_idx], from, to);
     }
@@ -606,6 +608,146 @@ pub(in crate::passes) fn recover_unique_local_pointer_field_loads(ctx: &mut Ctx,
         entry_idx,
         retired_load_pointers.into_iter().chain(local_table_roots),
     );
+}
+
+fn bitcastable_numeric_bits(ctx: &Ctx, ty: Word) -> Option<u32> {
+    let def = type_def_of(ctx, ty)?;
+    match def.class.opcode {
+        Op::TypeInt | Op::TypeFloat => match def.operands.first() {
+            Some(Operand::LiteralBit32(bits)) => Some(*bits),
+            _ => None,
+        },
+        Op::TypeVector => {
+            let (Some(Operand::IdRef(component)), Some(Operand::LiteralBit32(lanes))) =
+                (def.operands.first(), def.operands.get(1))
+            else {
+                return None;
+            };
+            let comp_def = type_def_of(ctx, *component)?;
+            if !matches!(comp_def.class.opcode, Op::TypeInt | Op::TypeFloat) {
+                return None;
+            }
+            let Some(Operand::LiteralBit32(bits)) = comp_def.operands.first() else {
+                return None;
+            };
+            bits.checked_mul(*lanes)
+        }
+        _ => None,
+    }
+}
+
+/// When a recovered local pointer field replaces an opaque pointer `from` with a typed pointer `to`
+/// whose pointee type differs from a same-width numeric `OpLoad` result or `OpStore` value (for
+/// example LLVM bitcast-elided `load <4 x i32>, ptr %gl_FragCoord` where `%gl_FragCoord` points to
+/// `<4 x float>`), split the access into a pointee-typed access plus `OpBitcast` before replacing
+/// `from` with `to`.
+fn rewrite_recovered_pointer_bitcast_accesses(
+    ctx: &mut Ctx,
+    entry_idx: usize,
+    replacements: &[(Word, Word)],
+) {
+    let replacement_map: HashMap<Word, Word> = replacements.iter().copied().collect();
+    let value_types = function_value_types(ctx, entry_idx);
+    let mut target_pointees: HashMap<Word, Word> = HashMap::default();
+    for &(from, mut to) in replacements {
+        let mut hops = 0usize;
+        while let Some(&next) = replacement_map.get(&to) {
+            if next == to || hops >= replacements.len() {
+                break;
+            }
+            to = next;
+            hops += 1;
+        }
+        let Some(to_ty) = value_types.get(&to).copied() else {
+            continue;
+        };
+        let Some(def) = type_def_of(ctx, to_ty) else {
+            continue;
+        };
+        if def.class.opcode == Op::TypePointer {
+            if let Some(Operand::IdRef(pointee)) = def.operands.get(1) {
+                target_pointees.insert(from, *pointee);
+            }
+        }
+    }
+    if target_pointees.is_empty() {
+        return;
+    }
+
+    let n_blocks = ctx.module.functions[entry_idx].blocks.len();
+    for bi in 0..n_blocks {
+        let old = ctx.module.functions[entry_idx].blocks[bi]
+            .instructions
+            .clone();
+        let mut changed = false;
+        let mut rebuilt = Vec::with_capacity(old.len());
+        for mut inst in old {
+            match inst.class.opcode {
+                Op::Load => {
+                    if let (Some(result_id), Some(want_ty), Some(Operand::IdRef(ptr))) =
+                        (inst.result_id, inst.result_type, inst.operands.first())
+                    {
+                        if let Some(&pointee_ty) = target_pointees.get(ptr) {
+                            if want_ty != pointee_ty
+                                && bitcastable_numeric_bits(ctx, want_ty).is_some_and(|bits| {
+                                    bitcastable_numeric_bits(ctx, pointee_ty) == Some(bits)
+                                })
+                            {
+                                let raw = ctx.module.fresh_id();
+                                rebuilt.push(Instruction::new(
+                                    Op::Load,
+                                    Some(pointee_ty),
+                                    Some(raw),
+                                    inst.operands,
+                                ));
+                                rebuilt.push(Instruction::new(
+                                    Op::Bitcast,
+                                    Some(want_ty),
+                                    Some(result_id),
+                                    vec![Operand::IdRef(raw)],
+                                ));
+                                changed = true;
+                                continue;
+                            }
+                        }
+                    }
+                    rebuilt.push(inst);
+                }
+                Op::Store => {
+                    if let (Some(Operand::IdRef(ptr)), Some(Operand::IdRef(val))) =
+                        (inst.operands.first(), inst.operands.get(1))
+                    {
+                        if let (Some(&pointee_ty), Some(&val_ty)) =
+                            (target_pointees.get(ptr), value_types.get(val))
+                        {
+                            if val_ty != pointee_ty
+                                && bitcastable_numeric_bits(ctx, val_ty).is_some_and(|bits| {
+                                    bitcastable_numeric_bits(ctx, pointee_ty) == Some(bits)
+                                })
+                            {
+                                let cast = ctx.module.fresh_id();
+                                rebuilt.push(Instruction::new(
+                                    Op::Bitcast,
+                                    Some(pointee_ty),
+                                    Some(cast),
+                                    vec![Operand::IdRef(*val)],
+                                ));
+                                inst.operands[1] = Operand::IdRef(cast);
+                                rebuilt.push(inst);
+                                changed = true;
+                                continue;
+                            }
+                        }
+                    }
+                    rebuilt.push(inst);
+                }
+                _ => rebuilt.push(inst),
+            }
+        }
+        if changed {
+            ctx.module.functions[entry_idx].blocks[bi].instructions = rebuilt;
+        }
+    }
 }
 
 fn dynamic_pointer_field_entries(
@@ -1337,5 +1479,191 @@ mod tests {
                 .operands,
             vec![Operand::IdRef(source)]
         );
+    }
+
+    #[test]
+    fn recover_unique_local_pointer_field_loads_bitcasts_mismatched_vector_load() {
+        let mut module = Module::new();
+        module.header = Some(ModuleHeader::new(40));
+        let uint = 1;
+        let float = 2;
+        let v4uint = 3;
+        let v4float = 4;
+        let ulong = 5;
+        let struct_ty = 6;
+        let ptr_fn_struct = 7;
+        let ptr_fn_ulong = 8;
+        let ptr_fn_v4float = 9;
+        let ptr_fn_uchar = 10;
+        let uchar = 11;
+        let zero = 12;
+        let marker = 13;
+        let root = 14;
+        let source = 15;
+        let slot = 16;
+        let loaded_ptr = 17;
+        let loaded_bits = 18;
+        module.types_global_values = vec![
+            Instruction::new(
+                Op::TypeInt,
+                None,
+                Some(uint),
+                vec![Operand::LiteralBit32(32), Operand::LiteralBit32(0)],
+            ),
+            Instruction::new(
+                Op::TypeFloat,
+                None,
+                Some(float),
+                vec![Operand::LiteralBit32(32)],
+            ),
+            Instruction::new(
+                Op::TypeVector,
+                None,
+                Some(v4uint),
+                vec![Operand::IdRef(uint), Operand::LiteralBit32(4)],
+            ),
+            Instruction::new(
+                Op::TypeVector,
+                None,
+                Some(v4float),
+                vec![Operand::IdRef(float), Operand::LiteralBit32(4)],
+            ),
+            Instruction::new(
+                Op::TypeInt,
+                None,
+                Some(ulong),
+                vec![Operand::LiteralBit32(64), Operand::LiteralBit32(0)],
+            ),
+            Instruction::new(
+                Op::TypeInt,
+                None,
+                Some(uchar),
+                vec![Operand::LiteralBit32(8), Operand::LiteralBit32(0)],
+            ),
+            Instruction::new(
+                Op::TypeStruct,
+                None,
+                Some(struct_ty),
+                vec![Operand::IdRef(ulong)],
+            ),
+            Instruction::new(
+                Op::TypePointer,
+                None,
+                Some(ptr_fn_struct),
+                vec![
+                    Operand::StorageClass(StorageClass::Function),
+                    Operand::IdRef(struct_ty),
+                ],
+            ),
+            Instruction::new(
+                Op::TypePointer,
+                None,
+                Some(ptr_fn_ulong),
+                vec![
+                    Operand::StorageClass(StorageClass::Function),
+                    Operand::IdRef(ulong),
+                ],
+            ),
+            Instruction::new(
+                Op::TypePointer,
+                None,
+                Some(ptr_fn_v4float),
+                vec![
+                    Operand::StorageClass(StorageClass::Function),
+                    Operand::IdRef(v4float),
+                ],
+            ),
+            Instruction::new(
+                Op::TypePointer,
+                None,
+                Some(ptr_fn_uchar),
+                vec![
+                    Operand::StorageClass(StorageClass::Function),
+                    Operand::IdRef(uchar),
+                ],
+            ),
+            Instruction::new(
+                Op::Constant,
+                Some(uint),
+                Some(zero),
+                vec![Operand::LiteralBit32(0)],
+            ),
+            Instruction::new(Op::ConstantNull, Some(ulong), Some(marker), vec![]),
+        ];
+        module.functions.push(Function {
+            def: None,
+            parameters: vec![],
+            blocks: vec![Block {
+                label: Some(Instruction::new(Op::Label, None, Some(20), vec![])),
+                instructions: vec![
+                    Instruction::new(
+                        Op::Variable,
+                        Some(ptr_fn_struct),
+                        Some(root),
+                        vec![Operand::StorageClass(StorageClass::Function)],
+                    ),
+                    Instruction::new(
+                        Op::Variable,
+                        Some(ptr_fn_v4float),
+                        Some(source),
+                        vec![Operand::StorageClass(StorageClass::Function)],
+                    ),
+                    Instruction::new(
+                        Op::InBoundsAccessChain,
+                        Some(ptr_fn_ulong),
+                        Some(slot),
+                        vec![Operand::IdRef(root), Operand::IdRef(zero)],
+                    ),
+                    Instruction::new(
+                        Op::Store,
+                        None,
+                        None,
+                        vec![Operand::IdRef(slot), Operand::IdRef(marker)],
+                    ),
+                    Instruction::new(
+                        Op::Load,
+                        Some(ptr_fn_uchar),
+                        Some(loaded_ptr),
+                        vec![Operand::IdRef(slot)],
+                    ),
+                    Instruction::new(
+                        Op::Load,
+                        Some(v4uint),
+                        Some(loaded_bits),
+                        vec![Operand::IdRef(loaded_ptr)],
+                    ),
+                ],
+            }],
+            end: None,
+        });
+        let mut ctx = Ctx::new(module);
+        ctx.emit_sidecar.local_pointer_field_stores.push(
+            crate::emit_sidecar::LocalPointerFieldStore {
+                id: marker,
+                source,
+                root,
+                indices: vec![0],
+            },
+        );
+
+        recover_unique_local_pointer_field_loads(&mut ctx, 0);
+
+        let body = &ctx.module.functions[0].blocks[0].instructions;
+        let bitcast = body
+            .iter()
+            .find(|inst| inst.result_id == Some(loaded_bits))
+            .expect("bitcast produces original loaded_bits id");
+        assert_eq!(bitcast.class.opcode, Op::Bitcast);
+        assert_eq!(bitcast.result_type, Some(v4uint));
+        let Operand::IdRef(raw_load_id) = bitcast.operands[0] else {
+            panic!("expected bitcast source id");
+        };
+        let raw_load = body
+            .iter()
+            .find(|inst| inst.result_id == Some(raw_load_id))
+            .expect("pointee-typed load");
+        assert_eq!(raw_load.class.opcode, Op::Load);
+        assert_eq!(raw_load.result_type, Some(v4float));
+        assert_eq!(raw_load.operands, vec![Operand::IdRef(source)]);
     }
 }

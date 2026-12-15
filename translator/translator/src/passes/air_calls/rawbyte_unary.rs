@@ -462,6 +462,46 @@ pub(in crate::passes) fn half_glsl_op(
     out
 }
 
+fn constant_f32_scalar_or_splat(ctx: &Ctx, id: Word) -> Option<f32> {
+    let inst = type_def_of(ctx, id)?;
+    let rty = inst.result_type?;
+    match inst.class.opcode {
+        Op::ConstantNull => {
+            if is_f32_scalar_or_vector(ctx, rty) || is_half_scalar_or_vector(ctx, rty) {
+                Some(0.0)
+            } else {
+                None
+            }
+        }
+        Op::Constant => {
+            let Operand::LiteralBit32(bits) = inst.operands.first()? else {
+                return None;
+            };
+            match scalar_bit_width(ctx, rty) {
+                32 => Some(f32::from_bits(*bits)),
+                16 => Some(crate::float16::f16_bits_to_f32((*bits & 0xffff) as u16)),
+                _ => None,
+            }
+        }
+        Op::ConstantComposite => {
+            let mut first: Option<f32> = None;
+            for operand in &inst.operands {
+                let Operand::IdRef(elem_id) = operand else {
+                    return None;
+                };
+                let value = constant_f32_scalar_or_splat(ctx, *elem_id)?;
+                match first {
+                    None => first = Some(value),
+                    Some(prev) if prev.to_bits() == value.to_bits() => {}
+                    Some(_) => return None,
+                }
+            }
+            first
+        }
+        _ => None,
+    }
+}
+
 pub(in crate::passes) fn lower_metal_pow(
     ctx: &mut Ctx,
     res: Word,
@@ -471,6 +511,203 @@ pub(in crate::passes) fn lower_metal_pow(
 ) -> Vec<Instruction> {
     let float_ty = float_equivalent(ctx, rty);
     let n = vector_len(ctx, float_ty);
+    if let Some(exp_const) = constant_f32_scalar_or_splat(ctx, exponent) {
+        if exp_const == 0.0 {
+            let one_rty = if float_ty == rty {
+                splat_or_scalar(ctx, rty, 1.0, n)
+            } else {
+                let one_half = ctx.const_half(1.0);
+                if n > 1 {
+                    splat(ctx, rty, one_half, n)
+                } else {
+                    one_half
+                }
+            };
+            return vec![Instruction::new(
+                Op::CopyObject,
+                Some(rty),
+                Some(res),
+                vec![Operand::IdRef(one_rty)],
+            )];
+        }
+        if exp_const.is_finite() {
+            let ext = ctx.glsl();
+            let mut out = Vec::new();
+            let basef = if float_ty == rty {
+                base
+            } else {
+                let wide = ctx.module.fresh_id();
+                out.push(Instruction::new(
+                    Op::FConvert,
+                    Some(float_ty),
+                    Some(wide),
+                    vec![Operand::IdRef(base)],
+                ));
+                wide
+            };
+            let exp_const_f = splat_or_scalar(ctx, float_ty, exp_const, n);
+            let is_integral = exp_const == exp_const.trunc();
+            let is_odd = is_integral && (exp_const * 0.5).trunc() * 2.0 != exp_const;
+            let result_f = if float_ty == rty {
+                res
+            } else {
+                ctx.module.fresh_id()
+            };
+            let magnitude_base = ctx.module.fresh_id();
+            out.push(Instruction::new(
+                Op::ExtInst,
+                Some(float_ty),
+                Some(magnitude_base),
+                vec![
+                    Operand::IdRef(ext),
+                    Operand::LiteralExtInstInteger(GLSLstd450::FAbs as u32),
+                    Operand::IdRef(basef),
+                ],
+            ));
+            if is_integral && !is_odd {
+                out.push(Instruction::new(
+                    Op::ExtInst,
+                    Some(float_ty),
+                    Some(result_f),
+                    vec![
+                        Operand::IdRef(ext),
+                        Operand::LiteralExtInstInteger(GLSLstd450::Pow as u32),
+                        Operand::IdRef(magnitude_base),
+                        Operand::IdRef(exp_const_f),
+                    ],
+                ));
+            } else if is_odd {
+                let bool_ty = if n > 1 {
+                    ctx.ty_vec_bool(n)
+                } else {
+                    ctx.ty_bool()
+                };
+                let int_scalar_ty = ctx.ty_sint();
+                let int_ty = if n > 1 {
+                    ctx.ty_vec_sint(n)
+                } else {
+                    int_scalar_ty
+                };
+                let zero_int_scalar = ctx.const_int_of(int_scalar_ty, 0);
+                let zero_int = if n > 1 {
+                    splat(ctx, int_ty, zero_int_scalar, n)
+                } else {
+                    zero_int_scalar
+                };
+                let magnitude = ctx.module.fresh_id();
+                let negated = ctx.module.fresh_id();
+                let base_bits = ctx.module.fresh_id();
+                let base_sign_neg = ctx.module.fresh_id();
+                out.extend([
+                    Instruction::new(
+                        Op::ExtInst,
+                        Some(float_ty),
+                        Some(magnitude),
+                        vec![
+                            Operand::IdRef(ext),
+                            Operand::LiteralExtInstInteger(GLSLstd450::Pow as u32),
+                            Operand::IdRef(magnitude_base),
+                            Operand::IdRef(exp_const_f),
+                        ],
+                    ),
+                    Instruction::new(
+                        Op::FNegate,
+                        Some(float_ty),
+                        Some(negated),
+                        vec![Operand::IdRef(magnitude)],
+                    ),
+                    Instruction::new(
+                        Op::Bitcast,
+                        Some(int_ty),
+                        Some(base_bits),
+                        vec![Operand::IdRef(basef)],
+                    ),
+                    Instruction::new(
+                        Op::SLessThan,
+                        Some(bool_ty),
+                        Some(base_sign_neg),
+                        vec![Operand::IdRef(base_bits), Operand::IdRef(zero_int)],
+                    ),
+                    Instruction::new(
+                        Op::Select,
+                        Some(float_ty),
+                        Some(result_f),
+                        vec![
+                            Operand::IdRef(base_sign_neg),
+                            Operand::IdRef(negated),
+                            Operand::IdRef(magnitude),
+                        ],
+                    ),
+                ]);
+            } else {
+                let bool_ty = if n > 1 {
+                    ctx.ty_vec_bool(n)
+                } else {
+                    ctx.ty_bool()
+                };
+                let zero = splat_or_scalar(ctx, float_ty, 0.0, n);
+                let infinity = splat_or_scalar(ctx, float_ty, f32::INFINITY, n);
+                let not_a_number = splat_or_scalar(ctx, float_ty, f32::NAN, n);
+                let magnitude = ctx.module.fresh_id();
+                let base_is_negative = ctx.module.fresh_id();
+                let base_is_finite = ctx.module.fresh_id();
+                let out_of_domain = ctx.module.fresh_id();
+                out.extend([
+                    Instruction::new(
+                        Op::ExtInst,
+                        Some(float_ty),
+                        Some(magnitude),
+                        vec![
+                            Operand::IdRef(ext),
+                            Operand::LiteralExtInstInteger(GLSLstd450::Pow as u32),
+                            Operand::IdRef(magnitude_base),
+                            Operand::IdRef(exp_const_f),
+                        ],
+                    ),
+                    Instruction::new(
+                        Op::FOrdLessThan,
+                        Some(bool_ty),
+                        Some(base_is_negative),
+                        vec![Operand::IdRef(basef), Operand::IdRef(zero)],
+                    ),
+                    Instruction::new(
+                        Op::FOrdNotEqual,
+                        Some(bool_ty),
+                        Some(base_is_finite),
+                        vec![Operand::IdRef(magnitude_base), Operand::IdRef(infinity)],
+                    ),
+                    Instruction::new(
+                        Op::LogicalAnd,
+                        Some(bool_ty),
+                        Some(out_of_domain),
+                        vec![
+                            Operand::IdRef(base_is_negative),
+                            Operand::IdRef(base_is_finite),
+                        ],
+                    ),
+                    Instruction::new(
+                        Op::Select,
+                        Some(float_ty),
+                        Some(result_f),
+                        vec![
+                            Operand::IdRef(out_of_domain),
+                            Operand::IdRef(not_a_number),
+                            Operand::IdRef(magnitude),
+                        ],
+                    ),
+                ]);
+            }
+            if float_ty != rty {
+                out.push(Instruction::new(
+                    Op::FConvert,
+                    Some(rty),
+                    Some(res),
+                    vec![Operand::IdRef(result_f)],
+                ));
+            }
+            return out;
+        }
+    }
     let bool_ty = if n > 1 {
         ctx.ty_vec_bool(n)
     } else {
@@ -1103,5 +1340,109 @@ mod tests {
                 assert!(!answers_unit, "pow({x}, {y})");
             }
         }
+    }
+
+    fn emitted_const_pow(x: f32, y: f32) -> f32 {
+        if y == 0.0 {
+            return 1.0;
+        }
+        assert!(y.is_finite());
+        let magnitude_base = x.abs();
+        let magnitude = powr(magnitude_base, y);
+        let is_integral = y == y.trunc();
+        let is_odd = is_integral && (y * 0.5).trunc() * 2.0 != y;
+        if is_integral && !is_odd {
+            magnitude
+        } else if is_odd {
+            if (x.to_bits() as i32) < 0 {
+                -magnitude
+            } else {
+                magnitude
+            }
+        } else if x < 0.0 && magnitude_base != f32::INFINITY {
+            f32::NAN
+        } else {
+            magnitude
+        }
+    }
+
+    #[test]
+    fn constant_exponent_pow_specializations_match_emitted_pow_on_every_edge() {
+        let bases = [
+            0.0f32,
+            -0.0,
+            -2.0,
+            -1.0,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            2.0,
+            f32::NAN,
+        ];
+        let exponents = [
+            0.0f32,
+            -0.0,
+            1.0,
+            -1.0,
+            2.0,
+            -2.0,
+            3.0,
+            -3.0,
+            4.0,
+            0.5,
+            2.4,
+            0.416_666_66,
+            -2.6,
+        ];
+        for &x in &bases {
+            for &y in &exponents {
+                let full = emitted_pow(x, y);
+                let specialized = emitted_const_pow(x, y);
+                if full.is_nan() {
+                    assert!(
+                        specialized.is_nan(),
+                        "const pow({x}, {y}) = {specialized}, expected NaN"
+                    );
+                } else {
+                    assert_eq!(
+                        specialized.to_bits(),
+                        full.to_bits(),
+                        "const pow({x}, {y}) mismatch: specialized={specialized} full={full}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lower_metal_pow_specializes_finite_constant_exponents() {
+        let mut ctx = super::Ctx::new(super::Module::new());
+        let f32_ty = ctx.ty_float();
+        let base = ctx.module.fresh_id();
+        let c_zero = ctx.const_float(0.0);
+        let c_even = ctx.const_float(2.0);
+        let c_odd = ctx.const_float(3.0);
+        let c_frac = ctx.const_float(2.4);
+        let c_inf = ctx.const_float(f32::INFINITY);
+
+        let res0 = ctx.module.fresh_id();
+        let out0 = super::lower_metal_pow(&mut ctx, res0, f32_ty, base, c_zero);
+        assert_eq!(out0.len(), 1);
+        assert_eq!(out0[0].class.opcode, super::Op::CopyObject);
+
+        let res_even = ctx.module.fresh_id();
+        let out_even = super::lower_metal_pow(&mut ctx, res_even, f32_ty, base, c_even);
+        assert_eq!(out_even.len(), 2, "even integer exponent only needs FAbs+Pow");
+
+        let res_odd = ctx.module.fresh_id();
+        let out_odd = super::lower_metal_pow(&mut ctx, res_odd, f32_ty, base, c_odd);
+        assert_eq!(out_odd.len(), 6, "odd integer exponent skips parity/domain checks");
+
+        let res_frac = ctx.module.fresh_id();
+        let out_frac = super::lower_metal_pow(&mut ctx, res_frac, f32_ty, base, c_frac);
+        assert_eq!(out_frac.len(), 6, "non-integer constant exponent skips parity checks");
+
+        let res_inf = ctx.module.fresh_id();
+        let out_inf = super::lower_metal_pow(&mut ctx, res_inf, f32_ty, base, c_inf);
+        assert!(out_inf.len() > 20, "non-finite constant keeps full guard ladder");
     }
 }

@@ -107,27 +107,71 @@ pub(in crate::passes) fn split_explicit_layout_type_aliases(
         }
     }
 
-    let insert_at = ctx
-        .module
-        .types_global_values
+    let explicit_layout_roots = block_structs
         .iter()
-        .position(|inst| {
-            inst.class.opcode == Op::TypePointer
-                && matches!(
-                    inst.operands.first(),
-                    Some(Operand::StorageClass(
-                        StorageClass::Workgroup | StorageClass::Function | StorageClass::Private
-                    ))
-                )
-                && matches!(
-                    inst.operands.get(1),
-                    Some(Operand::IdRef(pointee)) if cloned.contains_key(pointee)
-                )
-        })
-        .unwrap_or(ctx.module.types_global_values.len());
-    ctx.module
-        .types_global_values
-        .splice(insert_at..insert_at, cloned_types);
+        .copied()
+        .chain(
+            ctx.module
+                .types_global_values
+                .iter()
+                .chain(ctx.new_globals.iter())
+                .filter(|inst| {
+                    inst.class.opcode == Op::TypePointer
+                        && matches!(
+                            inst.operands.first(),
+                            Some(Operand::StorageClass(
+                                StorageClass::StorageBuffer
+                                    | StorageClass::Uniform
+                                    | StorageClass::PushConstant
+                                    | StorageClass::PhysicalStorageBuffer
+                            ))
+                        )
+                })
+                .filter_map(|inst| match inst.operands.get(1) {
+                    Some(Operand::IdRef(pointee)) => Some(*pointee),
+                    _ => None,
+                }),
+        )
+        .collect::<HashSet<_>>();
+    let explicit_layout_types = layout_types_reachable_from(&explicit_layout_roots, defs);
+
+    // Insert each cloned type immediately after the original type it was cloned from so every
+    // clone is defined after all of its operands and before every downstream type, pointer,
+    // constant, or function signature that references the original type.
+    let mut clone_by_new = cloned_types
+        .into_iter()
+        .filter_map(|inst| inst.result_id.map(|id| (id, inst)))
+        .collect::<HashMap<_, _>>();
+    let mut after_old = cloned
+        .iter()
+        .filter_map(|(&old, &new)| Some((old, clone_by_new.remove(&new)?)))
+        .collect::<HashMap<_, _>>();
+    let mut rebuilt_globals =
+        Vec::with_capacity(ctx.module.types_global_values.len() + after_old.len());
+    for inst in std::mem::take(&mut ctx.module.types_global_values) {
+        let id = inst.result_id;
+        rebuilt_globals.push(inst);
+        if let Some(cloned_inst) = id.and_then(|id| after_old.remove(&id)) {
+            rebuilt_globals.push(cloned_inst);
+        }
+    }
+    ctx.module.types_global_values = rebuilt_globals;
+    if !after_old.is_empty() {
+        let mut rebuilt_new = Vec::with_capacity(ctx.new_globals.len() + after_old.len());
+        for inst in std::mem::take(&mut ctx.new_globals) {
+            let id = inst.result_id;
+            rebuilt_new.push(inst);
+            if let Some(cloned_inst) = id.and_then(|id| after_old.remove(&id)) {
+                rebuilt_new.push(cloned_inst);
+            }
+        }
+        let mut leftovers = after_old.into_iter().collect::<Vec<_>>();
+        leftovers.sort_by_key(|(old, _)| *old);
+        for (_, inst) in leftovers {
+            rebuilt_new.push(inst);
+        }
+        ctx.new_globals = rebuilt_new;
+    }
 
     let mut cache_updates = vec![];
     repoint_unlaid_pointer_types(
@@ -137,6 +181,20 @@ pub(in crate::passes) fn split_explicit_layout_type_aliases(
         &mut cache_updates,
     );
     repoint_unlaid_pointer_types(&mut ctx.new_globals, &cloned, defs, &mut cache_updates);
+    repoint_unlaid_value_types(
+        &mut ctx.module.types_global_values,
+        &cloned,
+        &explicit_layout_types,
+        defs,
+        &mut cache_updates,
+    );
+    repoint_unlaid_value_types(
+        &mut ctx.new_globals,
+        &cloned,
+        &explicit_layout_types,
+        defs,
+        &mut cache_updates,
+    );
     for instruction in ctx
         .module
         .all_inst_iter_mut()
@@ -149,13 +207,13 @@ pub(in crate::passes) fn split_explicit_layout_type_aliases(
             instruction.result_type = Some(replacement);
         }
     }
-    for (id, old_operands, new_operands) in cache_updates {
-        let old_key = (Op::TypePointer, None, old_operands);
+    repair_laid_out_constant_composites(ctx, &cloned, defs);
+    for (op, id, old_operands, new_operands) in cache_updates {
+        let old_key = (op, None, old_operands);
         if ctx.struct_cache.get(&old_key) == Some(&id) {
             ctx.struct_cache.remove(&old_key);
         }
-        ctx.struct_cache
-            .insert((Op::TypePointer, None, new_operands), id);
+        ctx.struct_cache.insert((op, None, new_operands), id);
     }
 }
 
@@ -374,7 +432,7 @@ pub(in crate::passes) fn repoint_unlaid_pointer_types(
     instructions: &mut [Instruction],
     cloned: &HashMap<Word, Word>,
     defs: &mut HashMap<Word, Instruction>,
-    cache_updates: &mut Vec<(Word, Vec<Operand>, Vec<Operand>)>,
+    cache_updates: &mut Vec<(Op, Word, Vec<Operand>, Vec<Operand>)>,
 ) {
     for inst in instructions {
         if inst.class.opcode != Op::TypePointer {
@@ -400,9 +458,158 @@ pub(in crate::passes) fn repoint_unlaid_pointer_types(
         let Some(id) = inst.result_id else { continue };
         let old_operands = inst.operands.clone();
         inst.operands[1] = Operand::IdRef(new_pointee);
-        cache_updates.push((id, old_operands, inst.operands.clone()));
+        cache_updates.push((Op::TypePointer, id, old_operands, inst.operands.clone()));
         defs.insert(id, inst.clone());
     }
+}
+
+/// Pure SSA value-only composite types (such as a `OpTypeStruct` passed/returned by value and
+/// never stored in a buffer or local variable) and function signatures referencing a cloned
+/// type must also migrate their member/element/parameter operands to the unlaid clone so their
+/// `OpConstantComposite`, `OpCompositeExtract`, and `OpFunction` result types remain consistent.
+fn repoint_unlaid_value_types(
+    instructions: &mut [Instruction],
+    cloned: &HashMap<Word, Word>,
+    explicit_layout_types: &HashSet<Word>,
+    defs: &mut HashMap<Word, Instruction>,
+    cache_updates: &mut Vec<(Op, Word, Vec<Operand>, Vec<Operand>)>,
+) {
+    for inst in instructions {
+        let Some(id) = inst.result_id else {
+            continue;
+        };
+        match inst.class.opcode {
+            Op::TypeStruct | Op::TypeArray | Op::TypeRuntimeArray => {
+                if explicit_layout_types.contains(&id) || cloned.contains_key(&id) {
+                    continue;
+                }
+                let old_operands = inst.operands.clone();
+                let mut changed = false;
+                if inst.class.opcode == Op::TypeStruct {
+                    for operand in &mut inst.operands {
+                        if let Operand::IdRef(member) = operand {
+                            if let Some(&new_member) = cloned.get(member) {
+                                *member = new_member;
+                                changed = true;
+                            }
+                        }
+                    }
+                } else if let Some(Operand::IdRef(elem)) = inst.operands.first_mut() {
+                    if let Some(&new_elem) = cloned.get(elem) {
+                        *elem = new_elem;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    cache_updates.push((inst.class.opcode, id, old_operands, inst.operands.clone()));
+                    defs.insert(id, inst.clone());
+                }
+            }
+            Op::TypeFunction => {
+                let old_operands = inst.operands.clone();
+                let mut changed = false;
+                for operand in &mut inst.operands {
+                    if let Operand::IdRef(param_or_ret) = operand {
+                        if let Some(&new_ty) = cloned.get(param_or_ret) {
+                            *param_or_ret = new_ty;
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    cache_updates.push((Op::TypeFunction, id, old_operands, inst.operands.clone()));
+                    defs.insert(id, inst.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// If a constant composite retains an explicit-layout composite type (not in `cloned`), yet one
+/// of its `OpConstantNull`/`OpUndef` constituents had its `result_type` migrated from `old` to
+/// `cloned[old]`, mint a matching `OpConstantNull`/`OpUndef` of the expected member/element type
+/// immediately before the composite.
+fn repair_laid_out_constant_composites(
+    ctx: &mut Ctx,
+    cloned: &HashMap<Word, Word>,
+    defs: &HashMap<Word, Instruction>,
+) {
+    let mut const_ops: HashMap<Word, (Op, Word)> = HashMap::default();
+    for inst in ctx
+        .module
+        .types_global_values
+        .iter()
+        .chain(ctx.new_globals.iter())
+    {
+        if matches!(inst.class.opcode, Op::ConstantNull | Op::Undef) {
+            if let (Some(id), Some(ty)) = (inst.result_id, inst.result_type) {
+                const_ops.insert(id, (inst.class.opcode, ty));
+            }
+        }
+    }
+    let mut minted: HashMap<(Op, Word), Word> = HashMap::default();
+    let globals = std::mem::take(&mut ctx.module.types_global_values);
+    let new_globals = std::mem::take(&mut ctx.new_globals);
+    let (rebuilt_globals, rebuilt_new_globals) = {
+        let mut repair_section = |section: Vec<Instruction>| -> Vec<Instruction> {
+            let mut rebuilt = Vec::with_capacity(section.len());
+            for mut inst in section {
+                if matches!(
+                    inst.class.opcode,
+                    Op::ConstantComposite | Op::SpecConstantComposite
+                ) {
+                    if let Some(composite_ty) = inst.result_type.and_then(|ty| defs.get(&ty)) {
+                        for (idx, operand) in inst.operands.iter_mut().enumerate() {
+                            let Operand::IdRef(constituent_id) = operand else {
+                                continue;
+                            };
+                            let expected_ty = match composite_ty.class.opcode {
+                                Op::TypeStruct => match composite_ty.operands.get(idx) {
+                                    Some(Operand::IdRef(member)) => Some(*member),
+                                    _ => None,
+                                },
+                                Op::TypeArray | Op::TypeVector | Op::TypeMatrix => {
+                                    match composite_ty.operands.first() {
+                                        Some(Operand::IdRef(elem)) => Some(*elem),
+                                        _ => None,
+                                    }
+                                }
+                                _ => None,
+                            };
+                            let Some(expected_ty) = expected_ty else {
+                                continue;
+                            };
+                            let Some(&(op, actual_ty)) = const_ops.get(constituent_id) else {
+                                continue;
+                            };
+                            if actual_ty != expected_ty
+                                && cloned.get(&expected_ty) == Some(&actual_ty)
+                            {
+                                let replacement =
+                                    *minted.entry((op, expected_ty)).or_insert_with(|| {
+                                        let fresh = ctx.module.fresh_id();
+                                        rebuilt.push(Instruction::new(
+                                            op,
+                                            Some(expected_ty),
+                                            Some(fresh),
+                                            vec![],
+                                        ));
+                                        fresh
+                                    });
+                                *constituent_id = replacement;
+                            }
+                        }
+                    }
+                }
+                rebuilt.push(inst);
+            }
+            rebuilt
+        };
+        (repair_section(globals), repair_section(new_globals))
+    };
+    ctx.module.types_global_values = rebuilt_globals;
+    ctx.new_globals = rebuilt_new_globals;
 }
 
 pub(in crate::passes) fn layout_types_reachable_from(

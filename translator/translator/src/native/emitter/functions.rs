@@ -757,20 +757,46 @@ impl Emitter {
         let mut structured_active = false;
         let retry_debug = crate::env_vars::retry_debug();
         let planner_started = retry_debug.then(std::time::Instant::now);
-        let has_convergent_barrier = self.ir.functions.iter().any(|function| {
-            function.blocks.iter().any(|block| {
-                block.typed.as_ref().is_some_and(|typed| {
-                    typed.insts.iter().any(|inst| {
-                        inst.call().as_ref().is_some_and(|call| {
-                            matches!(
-                                call.callee.as_str(),
-                                "air.wg.barrier" | "air.simdgroup.barrier"
-                            )
-                        })
-                    })
-                })
-            })
-        });
+        let has_convergent_barrier = {
+            let mut visited = HashSet::default();
+            let mut worklist = vec![f.name.as_str()];
+            let mut found = false;
+            while let Some(name) = worklist.pop() {
+                if !visited.insert(name) {
+                    continue;
+                }
+                let Some(function) = self.ir.functions.iter().find(|fun| fun.name == name) else {
+                    continue;
+                };
+                for block in &function.blocks {
+                    let Some(typed) = block.typed.as_ref() else {
+                        continue;
+                    };
+                    for inst in &typed.insts {
+                        let Some(call) = inst.call() else {
+                            continue;
+                        };
+                        if matches!(
+                            call.callee.as_str(),
+                            "air.wg.barrier" | "air.simdgroup.barrier"
+                        ) {
+                            found = true;
+                            break;
+                        }
+                        if !visited.contains(call.callee.as_str()) {
+                            worklist.push(call.callee.as_str());
+                        }
+                    }
+                    if found {
+                        break;
+                    }
+                }
+                if found {
+                    break;
+                }
+            }
+            found
+        };
         let bounded_barrier_plan = has_convergent_barrier
             && body_blocks.len() <= crate::native::cfg::CROSS_ARM_EDGE_MAX_BLOCKS;
         let skip_source_cfg_construction = !bounded_barrier_plan

@@ -3351,6 +3351,140 @@ mod tests {
             "independently bound root remains unchanged"
         );
     }
+
+    #[test]
+    fn split_explicit_layout_aliases_updates_value_only_struct_and_constant_composite() {
+        let mut module = Module::new();
+        module.header = Some(ModuleHeader::new(40));
+        let float = 1;
+        let uint = 2;
+        let three = 3;
+        let arr_f3 = 4;
+        let block_st = 5;
+        let ptr_ssbo_block = 6;
+        let ssbo_var = 7;
+        let local_st = 8;
+        let ptr_fn_local = 9;
+        let value_st = 10;
+        let null_f3 = 11;
+        let null_f = 12;
+        let const_val_st = 13;
+        module.types_global_values = vec![
+            ty(Op::TypeFloat, float, vec![Operand::LiteralBit32(32)]),
+            ty(
+                Op::TypeInt,
+                uint,
+                vec![Operand::LiteralBit32(32), Operand::LiteralBit32(0)],
+            ),
+            Instruction::new(
+                Op::Constant,
+                Some(uint),
+                Some(three),
+                vec![Operand::LiteralBit32(3)],
+            ),
+            ty(
+                Op::TypeArray,
+                arr_f3,
+                vec![Operand::IdRef(float), Operand::IdRef(three)],
+            ),
+            ty(Op::TypeStruct, block_st, vec![Operand::IdRef(arr_f3)]),
+            ty(
+                Op::TypePointer,
+                ptr_ssbo_block,
+                vec![
+                    Operand::StorageClass(StorageClass::StorageBuffer),
+                    Operand::IdRef(block_st),
+                ],
+            ),
+            Instruction::new(
+                Op::Variable,
+                Some(ptr_ssbo_block),
+                Some(ssbo_var),
+                vec![Operand::StorageClass(StorageClass::StorageBuffer)],
+            ),
+            ty(Op::TypeStruct, local_st, vec![Operand::IdRef(arr_f3)]),
+            ty(
+                Op::TypePointer,
+                ptr_fn_local,
+                vec![
+                    Operand::StorageClass(StorageClass::Function),
+                    Operand::IdRef(local_st),
+                ],
+            ),
+            // Value-only struct (not pointed to by Function/Private/Workgroup or StorageBuffer)
+            ty(
+                Op::TypeStruct,
+                value_st,
+                vec![Operand::IdRef(arr_f3), Operand::IdRef(float)],
+            ),
+            Instruction::new(Op::ConstantNull, Some(arr_f3), Some(null_f3), vec![]),
+            Instruction::new(Op::ConstantNull, Some(float), Some(null_f), vec![]),
+            Instruction::new(
+                Op::ConstantComposite,
+                Some(value_st),
+                Some(const_val_st),
+                vec![Operand::IdRef(null_f3), Operand::IdRef(null_f)],
+            ),
+        ];
+
+        let mut defs = module
+            .types_global_values
+            .iter()
+            .filter_map(|inst| inst.result_id.map(|id| (id, inst.clone())))
+            .collect::<HashMap<_, _>>();
+        let mut ctx = Ctx::new(module);
+        split_explicit_layout_type_aliases(&mut ctx, &[(ssbo_var, block_st)], &mut defs);
+
+        let null_f3_ty = ctx
+            .module
+            .types_global_values
+            .iter()
+            .find(|inst| inst.result_id == Some(null_f3))
+            .and_then(|inst| inst.result_type)
+            .expect("null_f3 result type");
+        assert_ne!(
+            null_f3_ty, arr_f3,
+            "ConstantNull followed cloned unlaid array"
+        );
+        let value_st_member0 = match defs
+            .get(&value_st)
+            .and_then(|inst| inst.operands.first())
+        {
+            Some(Operand::IdRef(member)) => *member,
+            _ => panic!("value_st member 0"),
+        };
+        assert_eq!(
+            value_st_member0, null_f3_ty,
+            "value-only struct member must match cloned ConstantNull constituent type"
+        );
+        let block_st_member0 = match defs
+            .get(&block_st)
+            .and_then(|inst| inst.operands.first())
+        {
+            Some(Operand::IdRef(member)) => *member,
+            _ => panic!("block_st member 0"),
+        };
+        assert_eq!(
+            block_st_member0, arr_f3,
+            "StorageBuffer block struct keeps laid-out array type"
+        );
+        let clone_pos = ctx
+            .module
+            .types_global_values
+            .iter()
+            .position(|inst| inst.result_id == Some(null_f3_ty))
+            .expect("cloned array position");
+        let value_st_pos = ctx
+            .module
+            .types_global_values
+            .iter()
+            .position(|inst| inst.result_id == Some(value_st))
+            .expect("value_st position");
+        assert!(
+            clone_pos < value_st_pos,
+            "cloned array must be defined before value-only struct"
+        );
+    }
 }
 
 /// The value type of an `interpolant<T>` input: the 32-bit float scalar and vectors Vulkan can interpolate at run time.

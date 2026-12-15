@@ -3189,6 +3189,84 @@ fn native_dense_barrier_kernel_preserves_source_reconvergence() {
     validation.expect("valid structured barriers");
 }
 
+#[test]
+fn native_barrier_free_large_helper_does_not_enter_whole_cfg_state_machine() {
+    // Regression test for Blender's _gpu_shader_2D_update_mipmaps_srgba_8_8_8_8_comp:
+    // a barrier-free acyclic helper with >128 blocks in a module whose caller has
+    // air.wg.barrier must not inherit bounded_barrier_plan and be forced into
+    // renest_whole_cfg_dispatch (an artificial OpLoopMerge state machine).
+    let mut ll = String::from(
+        "target triple = \"spirv-unknown-vulkan1.2\"\n\
+         define internal fastcc i32 @helper(i32 %x, i32 %k) {\n\
+         entry:\n\
+         \x20 switch i32 %k, label %done [\n\
+         \x20   i32 2, label %c2\n\
+         \x20   i32 1, label %c1\n\
+         \x20 ]\n\
+         c2:\n\
+         \x20 %a0 = add i32 %x, 1\n\
+         \x20 br label %d0\n",
+    );
+    // 45 diamonds (~135 blocks total) inside case 2 falling through into c1.
+    for i in 0..45 {
+        let cur = format!("%a{i}");
+        let next = format!("%a{}", i + 1);
+        let next_blk = if i + 1 == 45 {
+            "c1".to_string()
+        } else {
+            format!("d{}", i + 1)
+        };
+        ll.push_str(&format!(
+            "d{i}:\n\
+             \x20 %cmp{i} = icmp slt i32 {cur}, 10\n\
+             \x20 br i1 %cmp{i}, label %t{i}, label %f{i}\n\
+             t{i}:\n\
+             \x20 %tv{i} = add i32 {cur}, 2\n\
+             \x20 br label %m{i}\n\
+             f{i}:\n\
+             \x20 %fv{i} = add i32 {cur}, 3\n\
+             \x20 br label %m{i}\n\
+             m{i}:\n\
+             \x20 {next} = phi i32 [ %tv{i}, %t{i} ], [ %fv{i}, %f{i} ]\n\
+             \x20 br label %{next_blk}\n"
+        ));
+    }
+    ll.push_str(
+        "c1:\n\
+         \x20 %from = phi i32 [ %x, %entry ], [ %a45, %m44 ]\n\
+         \x20 %res = add i32 %from, 5\n\
+         \x20 br label %done\n\
+         done:\n\
+         \x20 %retv = phi i32 [ %x, %entry ], [ %res, %c1 ]\n\
+         \x20 ret i32 %retv\n\
+         }\n\
+         define void @k(ptr addrspace(1) %out) {\n\
+         entry:\n\
+         \x20 %v = load i32, ptr addrspace(1) %out, align 4\n\
+         \x20 call void @air.wg.barrier(i32 3, i32 1)\n\
+         \x20 %r = call fastcc i32 @helper(i32 %v, i32 %v)\n\
+         \x20 store i32 %r, ptr addrspace(1) %out, align 4\n\
+         \x20 ret void\n\
+         }\n\
+         declare void @air.wg.barrier(i32, i32)\n\
+         !air.kernel = !{!0}\n!0 = !{ptr @k, !1, !2}\n!1 = !{}\n!2 = !{!3}\n\
+         !3 = !{i32 0, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read_write\", !\"air.arg_type_name\", !\"int*\", !\"air.arg_name\", !\"out\"}\n",
+    );
+    let tmp = std::env::temp_dir().join(format!("m2v_barrier_free_helper_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).expect("scratch");
+    let spv = crate::translate_sanitized_native(&ll, Stage::Kernel, &tmp)
+        .expect("barrier-free large helper translates");
+    let asm = disassemble(&spv).expect("disassemble");
+    assert!(asm.contains("OpControlBarrier"), "{asm}");
+    assert!(
+        !asm.contains("OpLoopMerge"),
+        "acyclic barrier-free helper must not become a whole-CFG dispatch loop:\n{asm}"
+    );
+    let validation = tools::spirv_val_bytes(&spv, &tmp);
+    let _ = std::fs::remove_dir_all(&tmp);
+    validation.expect("valid SPIR-V");
+}
+
 const TGCEIL_K32_LL: &str = r#"; ModuleID = 'k32.metal'
 source_filename = "k32.metal"
 target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
