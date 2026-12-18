@@ -1,7 +1,7 @@
 /*
  * NullMoth NVIDIA driver for macOS
  * Copyright (c) 2026 NullMoth Systems.
- * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 
 #include "../nvrm_off.h"
@@ -49,6 +49,7 @@ static inline thread_call_t nvrmfbCall(thread_call_func_t fn, thread_call_param_
 #include "nvrm-fb-safety.h"
 #include "nvrmfb_scanout_reserve.h"
 #include "nvrmfb_scaled_desktop.h"
+#include "nvrmfb_cursor_scale.h"
 #include "nvrmfb_start_rate.h"
 #include "nvrmfb_derived_rates.h"
 #include <IOKit/i2c/IOI2CInterface.h>
@@ -687,6 +688,8 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     unsigned fParkedCount = 0;
     struct NvKmsKapiMemory *fCurMem = nullptr; struct NvKmsKapiSurface *fCurSurf = nullptr;
     void *fCurKva = nullptr; NvU32 fCurDim = 0;
+    // The image as macOS gave it (fCurDim squared, straight alpha), kept so a mode change can size it again.
+    UInt32 *fCurSrc = nullptr; UInt32 fCurSrcW = 0, fCurSrcH = 0;
     NvU32 fCurMaxPx = 0, fCurCompModes = 0;
     SInt32 fCurX = 0, fCurY = 0; bool fCurVisible = false; bool fCurHaveImage = false;
     unsigned fCurApplies = 0; int fCurRc = 0;
@@ -706,6 +709,8 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     bool cursorInit();
     bool cursorApply(bool imageChanged = false);
     IOReturn setCursorImageLocked(void *cursorImage);
+    void cursorSizes(NvU32 *rw, NvU32 *rh, NvU32 *dw, NvU32 *dh) const;
+    bool cursorPack();
     uint64_t fVblNext = 0;
     unsigned fHudFrames = 0;
     NvU32 fNumHeads = 0, fNumConnectors = 0;
@@ -809,6 +814,7 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     volatile SInt32 fWillSleepOff = 0;
     static IOReturn sleepTap(OSObject *self, void *, IOFramebuffer *, IOIndex event, void *info);
     bool fDpyLost = false;   // the connector is disconnected; re-sense after its EDID is restored
+    bool fStandby = false;   // nvfbstandby: this instance started on a forced connection
     // macOS pushes an all-black output LUT right after a display comes back; only that window is ignored so a
     // deliberate fade or blackout still applies.
     UInt64 fBlackLutDeadline = 0;
@@ -937,6 +943,7 @@ OSDefineMetaClassAndStructors(NVRMNVDAFramebuffer, IOFramebuffer)
 struct nvrm_dpy_rec {
     NvKmsKapiDisplay handle; NvKmsKapiConnector connector; NvU32 headMask; NvBool internal;
     NvU32 hdaConnectorType; NvBool mst, connected, vrr; NvU32 edidSize; NvU8 edid[NVKMS_KAPI_EDID_BUFFER_SIZE];
+    NvBool standby;   // nvfbstandby: started at boot on a forced connection, nothing is plugged in
 };
 static NvU32 nvrmHdaConnectorType(const struct NvKmsKapiConnectorInfo *info)
 {
@@ -955,6 +962,21 @@ static NvU32 nvrmQueryHdaConnectorType(struct NvKmsKapiFunctionsTable *kms, stru
 static struct NvKmsKapiDevice *gDev;
 static struct nvrm_dpy_rec gDpy[NVKMS_KAPI_MAX_CONNECTORS * 2];
 static int gNDpy = -1;
+// nvfbstandby=<display handle, e.g. 0x400>. A display plugged in after boot gets a new
+// framebuffer that WindowServer never opens and the accelerator has no pipe for (issues #581, #704): it stays dark until
+// WindowServer restarts. With this boot-arg the named connector, when empty at boot, is started anyway on a forced
+// connection with a built-in 1920x1080 EDID, so its framebuffer exists before the arm and before WindowServer opens
+// the framebuffers. It reports itself disconnected to macOS from the start. A real monitor then takes the existing
+// 'known display is back with a different EDID' path (hotplugFire), which works without a WindowServer restart.
+// nvfbstandbyshow=1 leaves the forced display visible to macOS until the first real sense (fallback for testing).
+static const NvU8 kStandbyEdid[128] = { 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x39, 0xb3, 0x01, 0x5b, 0x00, 0x00, 0x00, 0x00, 0x32, 0x24, 0x01, 0x03, 0x80, 0x35, 0x1e, 0x78, 0x0a, 0xee, 0x91, 0xa3, 0x54, 0x4c, 0x99, 0x26, 0x0f, 0x50, 0x54, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x02, 0x3a, 0x80, 0x18, 0x71, 0x38, 0x2d, 0x40, 0x58, 0x2c, 0x45, 0x00, 0x13, 0x2b, 0x21, 0x00, 0x00, 0x1e, 0x00, 0x00, 0x00, 0xfc, 0x00, 0x48, 0x44, 0x4d, 0x49, 0x20, 0x65, 0x73, 0x70, 0x65, 0x72, 0x61, 0x0a, 0x20, 0x00, 0x00, 0x00, 0xfd, 0x00, 0x32, 0x4b, 0x1e, 0x50, 0x0f, 0x00, 0x0a, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe2 };
+static NvKmsKapiDisplay gStandbyDpy = 0;
+static NvU32 nvrmStandbyWanted()
+{
+    static int read_; static UInt32 want;
+    if (!read_) { read_ = 1; UInt32 v = 0; if (PE_parse_boot_argn("nvfbstandby", &v, sizeof v)) want = v; }
+    return want;
+}
 // How many displays the boot enumeration found. A framebuffer whose display index is >= this exists because a display
 // appeared after boot (hotplugFire adds it to gDpy and re-registers the idle nub), and that instance is the one that
 // has to tell the framework its connection is new -- see connectNotifyFire/enableController.
@@ -1328,6 +1350,37 @@ bool NVRMNVDAFramebuffer::kapiInit()
             r->edidSize = dd->edid.bufferSize > sizeof r->edid ? (NvU32)sizeof r->edid : dd->edid.bufferSize;
             nvu_copy(r->edid, dd->edid.buffer, r->edidSize);
         }
+        if (const NvU32 sb = nvrmStandbyWanted()) {
+            bool listed = false, known = false;
+            for (NvU32 i = 0; i < n; i++) if (handles[i] == sb) listed = true;
+            for (int k = 0; k < gNDpy; k++) if (gDpy[k].handle == sb) known = true;
+            if (!listed) FBLOG("standby: nvfbstandby=0x%x is not one of this card's display handles -- ignored", (unsigned)sb);
+            else if (known) FBLOG("standby: display 0x%x is connected at boot -- nothing to force", (unsigned)sb);
+            else if (gNDpy <= 0) FBLOG("standby: no real display at boot -- not forcing 0x%x (it would become the only head)", (unsigned)sb);
+            else if (gNDpy >= (int)(sizeof gDpy / sizeof gDpy[0])) FBLOG("standby: dpy table full");
+            else {
+                nvu_zero(dd, sizeof *dd); dd->handle = sb;
+                dd->forceConnected = NV_TRUE; dd->overrideEdid = NV_TRUE;
+                dd->edid.bufferSize = sizeof kStandbyEdid; nvu_copy(dd->edid.buffer, kStandbyEdid, sizeof kStandbyEdid);
+                struct NvKmsKapiStaticDisplayInfo si = {};
+                if (!fKms->getDynamicDisplayInfo(fDev, dd) || !dd->connected) FBLOG("standby: NVKMS refused the forced connection on 0x%x", (unsigned)sb);
+                else if (!fKms->getStaticDisplayInfo(fDev, sb, &si)) FBLOG("standby: no static info for 0x%x", (unsigned)sb);
+                else if (si.internal) FBLOG("standby: 0x%x is the internal panel -- ignored", (unsigned)sb);
+                else if (nvrmQueryHdaConnectorType(fKms, fDev, si.connectorHandle) != 0x800) FBLOG("standby: 0x%x is not an HDMI connector (DisplayPort needs a sink to train its link) -- ignored", (unsigned)sb);
+                else {
+                    struct nvrm_dpy_rec *r = &gDpy[gNDpy];
+                    nvu_zero(r, sizeof *r);
+                    r->connected = NV_TRUE; r->mst = si.isDpMST; r->vrr = NV_FALSE; r->standby = NV_TRUE;
+                    r->handle = sb; r->connector = si.connectorHandle; r->headMask = si.headMask; r->internal = NV_FALSE;
+                    r->hdaConnectorType = nvrmQueryHdaConnectorType(fKms, fDev, si.connectorHandle);
+                    r->edidSize = sizeof kStandbyEdid; nvu_copy(r->edid, kStandbyEdid, sizeof kStandbyEdid);
+                    gStandbyDpy = sb;
+                    FBLOG("standby: display 0x%x connector 0x%x headMask 0x%x forced connected with the built-in EDID -> index %d",
+                          (unsigned)sb, (unsigned)si.connectorHandle, (unsigned)si.headMask, gNDpy);
+                    gNDpy++;
+                }
+            }
+        }
         IOFree(dd, sizeof *dd);
         if (getProvider()) getProvider()->setProperty("connected-displays", (unsigned long long)gNDpy, 32);
         FBLOG("ENUMERATED: %d connected display(s) of %u handle(s), %u heads available",
@@ -1413,6 +1466,7 @@ bool NVRMNVDAFramebuffer::kapiInit()
     {
         struct nvrm_dpy_rec *r = &gDpy[fIndex];
         fDisplay = r->handle; fConnector = r->connector; fInternal = r->internal; fVrrSupported = r->vrr && vrrAllowed();
+        fStandby = r->standby;
         if (fInternal) FBLOG("fb%u: display 0x%x is internal -- reporting kIOConnectionBuiltIn", fIndex, fDisplay);
         takeEdid(r->edid, r->edidSize);
         FBLOG("fb%u: EDID %u B, panel %ux%u mm (imageWidth/imageHeight)", fIndex, (unsigned)fEdidSize,
@@ -2763,6 +2817,8 @@ bool NVRMNVDAFramebuffer::cursorInit()
     NvU32 dim = fCurMaxPx;
     if (dim > 256) dim = 256;
     NvU64 sz = (NvU64)dim * (NvU64)dim * 4ull;
+    if (!fCurSrc) fCurSrc = (UInt32 *)IOMalloc(256 * 256 * sizeof(UInt32));
+    if (!fCurSrc) { FBLOG("cursor: image buffer allocation FAILED"); return false; }
     struct NvKmsKapiAllocateMemoryParams mp; nvu_zero(&mp, sizeof mp);
     NvU8 compressible = 0;
     mp.layout = NvKmsSurfaceMemoryLayoutPitch;
@@ -2873,12 +2929,66 @@ IOReturn NVRMNVDAFramebuffer::setCursorImage(void *cursorImage)
     NVRMDisplayGate gate; if (!gate.valid()) return kIOReturnUnsupported;
     return setCursorImageLocked(cursorImage);
 }
+// The raster and the desktop scaled to it, both as macOS sees them (before a rotation).
+void NVRMNVDAFramebuffer::cursorSizes(NvU32 *rw, NvU32 *rh, NvU32 *dw, NvU32 *dh) const
+{
+    const bool swap = (fCurTransform & kIOScaleSwapAxes) != 0;
+    *rw = swap ? fH : fW; *rh = swap ? fW : fH;
+    const bool scaledDesk = fCurId != kModeId && fCurDT.horizontalScaled && fCurDT.verticalScaled;
+    *dw = scaledDesk ? fCurDT.horizontalScaled : *rw; *dh = scaledDesk ? fCurDT.verticalScaled : *rh;
+}
+// Writes fCurSrc to the cursor plane at the current mode's size and rotation. The display gate is held.
+bool NVRMNVDAFramebuffer::cursorPack()
+{
+    UInt32 w = fCurSrcW, h = fCurSrcH; const UInt32 *img = fCurSrc;
+    if (!img || !fCurKva || !w || !h || w > fCurDim || h > fCurDim) return false;
+    const size_t bytes = (size_t)fCurDim * fCurDim * sizeof(UInt32);
+    UInt32 *scaled = nullptr, *turned = nullptr;
+    SInt32 thx = fCurHotX, thy = fCurHotY;   // where the hot spot is on the plane
+    NvU32 rw, rh, dkw, dkh; cursorSizes(&rw, &rh, &dkw, &dkh);
+    const UInt32 nw = nvrmfb_cursor_len(w, rw, dkw), nh = nvrmfb_cursor_len(h, rh, dkh);
+    // An image that would outgrow the plane keeps its size, as before.
+    if ((nw != w || nh != h) && nw <= fCurDim && nh <= fCurDim) {
+        scaled = (UInt32 *)IOMalloc(bytes);
+        if (scaled && nvrmfb_cursor_resample((unsigned *)scaled, nw, nh, (const unsigned *)img, w, h)) {
+            thx = (SInt32)(((SInt64)thx * (SInt64)rw) / (SInt64)dkw);
+            thy = (SInt32)(((SInt64)thy * (SInt64)rh) / (SInt64)dkh);
+            img = scaled; w = nw; h = nh;
+        }
+    }
+    if (fCurTransform) {
+        const bool swap = (fCurTransform & kIOScaleSwapAxes) != 0;
+        const bool ix = (fCurTransform & kIOScaleInvertX) != 0, iy = (fCurTransform & kIOScaleInvertY) != 0;
+        const UInt32 dw = swap ? h : w, dh = swap ? w : h;
+        turned = (UInt32 *)IOMalloc(bytes);
+        if (turned) {
+            for (UInt32 y = 0; y < dh; y++) for (UInt32 x = 0; x < dw; x++) {
+                const UInt32 ux = iy ? dw - 1 - x : x, uy = ix ? dh - 1 - y : y;
+                const UInt32 sx = swap ? uy : ux, sy = swap ? ux : uy;
+                turned[y * dw + x] = img[sy * w + sx];
+            }
+            if (swap) { const SInt32 t = thx; thx = thy; thy = t; }
+            if (iy) thx = (SInt32)dw - thx - 1;
+            if (ix) thy = (SInt32)dh - thy - 1;
+            img = turned; w = dw; h = dh;
+        }
+    }
+    const bool packed = nvrmPackCursor((UInt32 *)fCurKva, fCurDim, img, w, h);
+    if (packed) {
+        fCurTurnedHotX = thx; fCurTurnedHotY = thy;
+        static unsigned packs;
+        if (++packs <= 4) FBLOG("cursor packed %u: %ux%u -> %ux%u (desktop %ux%u raster %ux%u)", packs,
+            (unsigned)fCurSrcW, (unsigned)fCurSrcH, (unsigned)w, (unsigned)h, dkw, dkh, rw, rh);
+    }
+    if (turned) IOFree(turned, bytes);
+    if (scaled) IOFree(scaled, bytes);
+    __asm__ __volatile__("sfence" ::: "memory");
+    return packed;
+}
 IOReturn NVRMNVDAFramebuffer::setCursorImageLocked(void *cursorImage)
 {
-    size_t bytes = (size_t)fCurDim * fCurDim * sizeof(UInt32);
-    UInt32 *staging = (UInt32 *)IOMalloc(bytes);
-    if (!staging) return kIOReturnNoMemory;
-    nvu_zero(staging, bytes);
+    if (!fCurSrc) return kIOReturnNoMemory;
+    nvu_zero(fCurSrc, (size_t)fCurDim * fCurDim * sizeof(UInt32));
     IOHardwareCursorDescriptor d; nvu_zero(&d, sizeof d);
     d.majorVersion = kHardwareCursorDescriptorMajorVersion;
     d.minorVersion = kHardwareCursorDescriptorMinorVersion;
@@ -2888,32 +2998,11 @@ IOReturn NVRMNVDAFramebuffer::setCursorImageLocked(void *cursorImage)
     IOHardwareCursorInfo ci; nvu_zero(&ci, sizeof ci);
     ci.majorVersion = kHardwareCursorInfoMajorVersion;
     ci.minorVersion = kHardwareCursorInfoMinorVersion;
-    ci.hardwareCursorData = (UInt8 *)staging;
-    bool converted = convertCursorImage(cursorImage, &d, &ci);
-    UInt32 w = ci.cursorWidth, h = ci.cursorHeight; const UInt32 *img = staging; UInt32 *turned = nullptr;
-    SInt32 hx = (SInt32)ci.cursorHotSpotX, hy = (SInt32)ci.cursorHotSpotY, thx = hx, thy = hy;
-    if (converted && fCurTransform && w && h && (UInt64)w * h * sizeof(UInt32) <= bytes) {
-        const bool swap = (fCurTransform & kIOScaleSwapAxes) != 0;
-        const bool ix = (fCurTransform & kIOScaleInvertX) != 0, iy = (fCurTransform & kIOScaleInvertY) != 0;
-        const UInt32 dw = swap ? h : w, dh = swap ? w : h;
-        turned = (UInt32 *)IOMalloc(bytes);
-        if (turned) {
-            for (UInt32 y = 0; y < dh; y++) for (UInt32 x = 0; x < dw; x++) {
-                const UInt32 ux = iy ? dw - 1 - x : x, uy = ix ? dh - 1 - y : y;
-                const UInt32 sx = swap ? uy : ux, sy = swap ? ux : uy;
-                turned[y * dw + x] = staging[sy * w + sx];
-            }
-            thx = swap ? hy : hx; thy = swap ? hx : hy;
-            if (iy) thx = (SInt32)dw - thx - 1;
-            if (ix) thy = (SInt32)dh - thy - 1;
-            img = turned; w = dw; h = dh;
-        }
-    }
-    bool packed = converted && nvrmPackCursor((UInt32 *)fCurKva, fCurDim, img, w, h);
-    if (packed) { fCurHotX = hx; fCurHotY = hy; fCurTurnedHotX = thx; fCurTurnedHotY = thy; }
-    if (turned) IOFree(turned, bytes);
-    IOFree(staging, bytes);
-    if (!packed) {
+    ci.hardwareCursorData = (UInt8 *)fCurSrc;
+    const bool converted = convertCursorImage(cursorImage, &d, &ci);
+    fCurSrcW = converted ? ci.cursorWidth : 0; fCurSrcH = converted ? ci.cursorHeight : 0;
+    if (converted) { fCurHotX = (SInt32)ci.cursorHotSpotX; fCurHotY = (SInt32)ci.cursorHotSpotY; }
+    if (!cursorPack()) {
         bool hadImage = fCurHaveImage;
         fCurHaveImage = false;
         if (hadImage) cursorApply();
@@ -2921,7 +3010,6 @@ IOReturn NVRMNVDAFramebuffer::setCursorImageLocked(void *cursorImage)
         if (++refused <= 4) FBLOG("cursor conversion declined %u (discovery or unsupported image)", refused);
         return kIOReturnUnsupported;
     }
-    __asm__ __volatile__("sfence" ::: "memory");
     fCurHaveImage = true;
     static unsigned images;
     if (++images <= 4) FBLOG("K8 cursor image %u: %ux%u hot %u,%u plane %u",
@@ -2935,9 +3023,7 @@ IOReturn NVRMNVDAFramebuffer::setCursorState(SInt32 x, SInt32 y, bool visible)
     if (!fCurSurf || !fCursorCall || !fCurStateLock) return kIOReturnUnsupported;
     {
         const bool swap = (fCurTransform & kIOScaleSwapAxes) != 0;
-        const NvU32 tw = swap ? fH : fW, th = swap ? fW : fH;
-        const bool scaledDesk = fCurId != kModeId && fCurDT.horizontalScaled && fCurDT.verticalScaled;
-        const NvU32 dw = scaledDesk ? fCurDT.horizontalScaled : tw, dh = scaledDesk ? fCurDT.verticalScaled : th;
+        NvU32 tw, th, dw, dh; cursorSizes(&tw, &th, &dw, &dh);
         SInt32 px = x + fCurHotX, py = y + fCurHotY;
         if (dw && dh && (dw != tw || dh != th)) {
             px = (SInt32)(((SInt64)px * (SInt64)tw) / (SInt64)dw);
@@ -2947,8 +3033,8 @@ IOReturn NVRMNVDAFramebuffer::setCursorState(SInt32 x, SInt32 y, bool visible)
             if (swap) { const SInt32 t = px; px = py; py = t; }
             if (fCurTransform & kIOScaleInvertY) px = (SInt32)fW - 1 - px;
             if (fCurTransform & kIOScaleInvertX) py = (SInt32)fH - 1 - py;
-            x = px - fCurTurnedHotX; y = py - fCurTurnedHotY;
-        } else { x = px - fCurHotX; y = py - fCurHotY; }
+        }
+        x = px - fCurTurnedHotX; y = py - fCurTurnedHotY;
     }
     IOInterruptState state = IOSimpleLockLockDisableInterrupt(fCurStateLock);
     const bool same = x == fCurX && y == fCurY && visible == fCurVisible && fCurRc == NV_KMS_FLIP_RESULT_SUCCESS;
@@ -3387,6 +3473,13 @@ bool NVRMNVDAFramebuffer::start(IOService *provider)
     registerPowerDriver(this, kFBPowerStates, 2);
     FBLOG("registerPowerDriver(2 states) done");
     FBLOG("started on %s", provider->getName());
+    if (fStandby) {
+        UInt32 show = 0; PE_parse_boot_argn("nvfbstandbyshow", &show, sizeof show);
+        if (!show) { fDpyLost = true; fEdidSize = 0; clearDisplayAudioProperties(); }
+        FBLOG("fb%u: STANDBY on display 0x%x head %u -- %s; real sense in 20 s", fIndex, (unsigned)fDisplay, fHead,
+              show ? "shown to macOS until the first real sense (nvfbstandbyshow)" : "reported disconnected to macOS");
+        if (gHotplug) { uint64_t d; clock_interval_to_deadline(20000, kMillisecondScale, &d); thread_call_enter_delayed(gHotplug, d); }
+    }
     fbGuardCleared("the framebuffer has its scanout memory and a display mode");
     return true;
 }
@@ -3512,6 +3605,7 @@ void NVRMNVDAFramebuffer::free()
 {
     if (fFlipCacheLock) { IOSimpleLockFree(fFlipCacheLock); fFlipCacheLock = nullptr; }
     if (fCurStateLock) { IOSimpleLockFree(fCurStateLock); fCurStateLock = nullptr; }
+    if (fCurSrc) { IOFree(fCurSrc, 256 * 256 * sizeof(UInt32)); fCurSrc = nullptr; }
     fConsKva = nullptr; OSSafeReleaseNULL(fConsMap); OSSafeReleaseNULL(fConsMem);
     OSSafeReleaseNULL(fPxMap);
     super::free();
@@ -3639,6 +3733,8 @@ IOReturn NVRMNVDAFramebuffer::setDisplayMode(IODisplayModeID mode, IOIndex depth
             if (result == kIOReturnSuccess) fCurDT = dt;
         }
     }
+    // macOS need not send the cursor image again after a mode change, so size the one on the plane for the new mode.
+    if (result == kIOReturnSuccess && fCurHaveImage) cursorPack();
     if (result == kIOReturnSuccess) refreshDisplayAudioProperties();
     return result;
 }

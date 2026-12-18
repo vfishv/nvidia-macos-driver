@@ -1,7 +1,7 @@
 /*
  * NullMoth NVIDIA driver for macOS
  * Copyright (c) 2026 NullMoth Systems.
- * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 
 #import <Foundation/Foundation.h>
@@ -14,6 +14,7 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <mach/mach.h>
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -649,58 +650,86 @@ static void nvmtl_nvenc_hevc_register(void)
     });
 }
 // ANGLE refuses Metal on NVIDIA (disableMetalOnNvidia), and Chromium on macOS has no other GL backend, so without this
-// the GPU process exits at start-up and the app draws everything on the CPU. Chrome, Chromium, Brave, Edge and Discord
-// get it by default, and so do Electron apps (matched by name or by the Electron framework in the bundle): without it their GPU
-// process draws through ANGLE's OpenGL path and Apple's OpenGL layer, which keeps the GPU process main thread busy.
-// NVMTL_ANGLE_METAL=0 turns the rule off in every process. An existing
-// ANGLE override is kept; no sandbox setting is changed.
-// Matched three ways: by process name, by the frameworks in the app bundle, and by ANGLE's own libraries
-// (libGLESv2.dylib, libEGL.dylib) already loaded in the process. The loaded-library check covers Chromium-based apps
-// whose names and bundles the first two miss (Vivaldi, Opera, Arc and other CEF hosts). It is an addition, not a
-// replacement: a process that creates its Metal device before ANGLE is loaded is still matched by the first two.
-static bool nvmtl_angle_chrome_family(void)
+// the GPU process exits at start-up and the app draws everything on the CPU. The rule is on in any app built on
+// Chromium (browsers, Electron apps, CEF hosts) and any app that ships ANGLE itself, found by what the bundle holds,
+// with no list of names to keep up to date.
+// NVMTL_ANGLE_METAL=1 turns it on in a process this does not find, =0 turns it off everywhere. An existing ANGLE
+// override is kept; no sandbox setting is changed.
+static bool nvmtl_dir_has_name_ending(const char *dir, const char *ending)
 {
-    const char *me = getprogname();
-    if (!me) return false;
-
-    // 1. By process name. "Helper" and "Edge" alone also match unrelated apps (every app's own helper tools,
-    // "EdgeView"), so Edge is matched by its full name and helpers through the framework check below.
-    if (strstr(me, "Chrome") != NULL ||
-        strstr(me, "Chromium") != NULL ||
-        strstr(me, "Electron") != NULL ||
-        strstr(me, "Brave") != NULL ||
-        strncmp(me, "Microsoft Edge", 14) == 0 ||
-        strstr(me, "Discord") != NULL) {
-        return true;
+    DIR *d = opendir(dir);
+    if (!d) return false;
+    const size_t m = strlen(ending);
+    bool found = false;
+    struct dirent *e;
+    while (!found && (e = readdir(d)) != NULL) {
+        const size_t n = strlen(e->d_name);
+        found = n > m && strcmp(e->d_name + n - m, ending) == 0;
     }
-
-    // 2. By the frameworks the app bundle ships.
-    char path[PATH_MAX];
-    if (proc_pidpath(getpid(), path, sizeof(path)) > 0) {
-        char app_path[PATH_MAX];
-        strlcpy(app_path, path, sizeof(app_path));
-
-        char *p = strstr(app_path, ".app");
-        if (p != NULL) {
-            *(p + 4) = '\0'; // Truncate to the root directory of .app
-
-            char check_buf[PATH_MAX];
-
-            snprintf(check_buf, sizeof(check_buf), "%s/Contents/Frameworks/libEGL.dylib", app_path);
-            if (access(check_buf, F_OK) == 0) return true;
-
-            snprintf(check_buf, sizeof(check_buf), "%s/Contents/Frameworks/Chromium Embedded Framework.framework", app_path);
-            if (access(check_buf, F_OK) == 0) return true;
-
-            snprintf(check_buf, sizeof(check_buf), "%s/Contents/Frameworks/Electron Framework.framework", app_path);
-            if (access(check_buf, F_OK) == 0) return true;
-
-            snprintf(check_buf, sizeof(check_buf), "%s/Contents/Frameworks/libffmpeg.dylib", app_path);
-            if (access(check_buf, F_OK) == 0) return true;
+    closedir(d);
+    return found;
+}
+// Two things mark an app that draws through ANGLE. Chromium runs its GPU work in a helper app named "<name> Helper
+// (GPU).app", which every Chromium-based app ships whether or not ANGLE is a separate file (Chrome, Edge and Opera link
+// it into their framework). An app that uses ANGLE on its own ships libGLESv2.dylib.
+static bool nvmtl_dir_marks_angle(const char *dir, const char *helpers, const char *libraries)
+{
+    char p[PATH_MAX];
+    snprintf(p, sizeof p, "%s/%s", dir, helpers);
+    if (nvmtl_dir_has_name_ending(p, " (GPU).app")) return true;
+    snprintf(p, sizeof p, "%s/%s/libGLESv2.dylib", dir, libraries);
+    return access(p, F_OK) == 0;
+}
+// A framework keeps them in Helpers and Libraries, either at its top or under Versions/<any>: Electron and CEF use
+// Versions/A, Chrome and the browsers built from it name the folder after the browser's version.
+static bool nvmtl_framework_marks_angle(const char *framework)
+{
+    if (nvmtl_dir_marks_angle(framework, "Helpers", "Libraries")) return true;
+    char p[PATH_MAX];
+    snprintf(p, sizeof p, "%s/Versions", framework);
+    DIR *d = opendir(p);
+    if (!d) return false;
+    bool found = false;
+    struct dirent *e;
+    while (!found && (e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        snprintf(p, sizeof p, "%s/Versions/%s", framework, e->d_name);
+        found = nvmtl_dir_marks_angle(p, "Helpers", "Libraries");
+    }
+    closedir(d);
+    return found;
+}
+static bool nvmtl_app_uses_angle(void)
+{
+    // 1. In the app bundle. A helper process lives in a bundle nested inside the app, so the outermost .app is the one
+    // to look in. This is what matters at start-up: the Metal device is often made before ANGLE is loaded.
+    char app[PATH_MAX];
+    if (proc_pidpath(getpid(), app, sizeof app) > 0) {
+        char *end = strstr(app, ".app/");
+        if (end != NULL) {
+            end[4] = '\0';
+            char p[PATH_MAX];
+            // Electron and CEF apps keep the helper apps, and sometimes ANGLE, directly in Contents/Frameworks.
+            snprintf(p, sizeof p, "%s/Contents", app);
+            if (nvmtl_dir_marks_angle(p, "Frameworks", "Frameworks")) return true;
+            snprintf(p, sizeof p, "%s/Contents/Frameworks", app);
+            DIR *d = opendir(p);
+            if (d) {
+                bool found = false;
+                struct dirent *e;
+                while (!found && (e = readdir(d)) != NULL) {
+                    size_t n = strlen(e->d_name);
+                    if (n <= 10 || strcmp(e->d_name + n - 10, ".framework") != 0) continue;
+                    snprintf(p, sizeof p, "%s/Contents/Frameworks/%s", app, e->d_name);
+                    found = nvmtl_framework_marks_angle(p);
+                }
+                closedir(d);
+                if (found) return true;
+            }
         }
     }
 
-    // 3. By ANGLE's libraries in the process.
+    // 2. Already loaded in the process, wherever it came from.
     const uint32_t n = _dyld_image_count();
     for (uint32_t i = 0; i < n; i++) {
         const char *img = _dyld_get_image_name(i);
@@ -716,14 +745,14 @@ __attribute__((constructor)) static void nvmtl_angle_allow_nvidia(void)
     const char *opt = getenv("NVMTL_ANGLE_METAL");
     if (opt && !strcmp(opt, "0")) return;
     const char *me = getprogname();
-    if (!(opt && !strcmp(opt, "1")) && !nvmtl_angle_chrome_family()) return;
+    if (!(opt && !strcmp(opt, "1")) && !nvmtl_app_uses_angle()) return;
     const char *key = "ANGLE_FEATURE_OVERRIDES_DISABLED", *rule = "disableMetalOnNvidia";
     const char *cur = getenv(key);
     if (cur && strstr(cur, rule)) return;
     // One line per process, outside nvlog's release failure filter: a field report must show whether the rule was
     // active in this process.
     syslog(LOG_NOTICE, "NullMoth: angle: Metal allowed in %s (%s; NVMTL_ANGLE_METAL=0 disables)", me ? me : "?",
-           (opt && !strcmp(opt, "1")) ? "NVMTL_ANGLE_METAL=1" : "Chrome family");
+           (opt && !strcmp(opt, "1")) ? "NVMTL_ANGLE_METAL=1" : "Chromium or ANGLE in the app");
     char v[1024];
     if (cur && *cur) snprintf(v, sizeof v, "%s:%s", cur, rule); else snprintf(v, sizeof v, "%s", rule);
     setenv(key, v, 1);
