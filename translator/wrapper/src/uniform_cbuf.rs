@@ -184,10 +184,18 @@ pub fn promote(bytes: &[u8], binding: u32, limit: u32) -> Result<(Vec<u8>, u32),
     if deco(root, Decoration::NonWritable).is_none() { return Err("GL uniform lacks read-only metadata".into()); }
     let block = var.result_type.and_then(|p| defs.get(&p)).and_then(|p| p.operands.get(1)).and_then(id)
         .ok_or("GL uniform has no block type")?;
-    let structure = defs.get(&block).filter(|s| s.class.opcode == Op::TypeStruct && s.operands.len() == 1)
-        .ok_or("GL uniform is not a one-member block")?;
-    if deco(block, Decoration::Block).is_none()
-        || !m.annotations.iter().any(|a| a.operands == [
+    let structure = defs.get(&block).filter(|s| s.class.opcode == Op::TypeStruct)
+        .ok_or("GL uniform is not a block struct")?;
+    if deco(block, Decoration::Block).is_none() {
+        return Err("GL uniform has an unsupported block layout".into());
+    }
+    let is_runtime_word_block = structure.operands.len() == 1
+        && id(&structure.operands[0]).and_then(|a| defs.get(&a))
+            .is_some_and(|a| a.class.opcode == Op::TypeRuntimeArray);
+    if !is_runtime_word_block {
+        return promote_static_struct(m, &defs, root, block, limit);
+    }
+    if !m.annotations.iter().any(|a| a.operands == [
             Operand::IdRef(block), Operand::LiteralBit32(0), Operand::Decoration(Decoration::Offset), Operand::LiteralBit32(0)]) {
         return Err("GL uniform has an unsupported block layout".into());
     }
@@ -353,6 +361,218 @@ pub fn promote(bytes: &[u8], binding: u32, limit: u32) -> Result<(Vec<u8>, u32),
     Ok((m.assemble().iter().flat_map(|w| w.to_le_bytes()).collect(), extent))
 }
 
+fn static_type_size(
+    m: &rspirv::dr::Module,
+    defs: &HashMap<u32, Instruction>,
+    constants: &mut ConstantInts<'_>,
+    ty: u32,
+    matrix_stride: Option<u32>,
+    row_major: bool,
+    depth: u32,
+) -> Result<u32, String> {
+    if depth >= 32 { return Err("uniform struct nesting too deep".into()); }
+    let def = defs.get(&ty).ok_or("missing uniform member type")?;
+    match def.class.opcode {
+        Op::TypeInt => {
+            let Some(w) = def.operands.first().and_then(lit) else { return Err("invalid int type".into()); };
+            match w { 8 | 16 | 32 | 64 => Ok(w / 8), _ => Err("unsupported int width in uniform struct".into()) }
+        }
+        Op::TypeFloat => {
+            let Some(w) = def.operands.first().and_then(lit) else { return Err("invalid float type".into()); };
+            match w { 16 | 32 | 64 => Ok(w / 8), _ => Err("unsupported float width in uniform struct".into()) }
+        }
+        Op::TypeVector => {
+            let elem = def.operands.first().and_then(id).ok_or("missing vector element")?;
+            let cnt = def.operands.get(1).and_then(lit).ok_or("missing vector count")?;
+            let esz = static_type_size(m, defs, constants, elem, None, false, depth + 1)?;
+            esz.checked_mul(cnt).ok_or_else(|| "uniform vector size overflow".into())
+        }
+        Op::TypeMatrix => {
+            let col_ty = def.operands.first().and_then(id).ok_or("missing matrix column type")?;
+            let cols = def.operands.get(1).and_then(lit).ok_or("missing matrix column count")?;
+            let stride = matrix_stride.ok_or("matrix in uniform struct missing MatrixStride")?;
+            let col_def = defs.get(&col_ty).filter(|c| c.class.opcode == Op::TypeVector)
+                .ok_or("invalid matrix column type")?;
+            let rows = col_def.operands.get(1).and_then(lit).ok_or("missing matrix row count")?;
+            let _ = static_type_size(m, defs, constants, col_ty, None, false, depth + 1)?;
+            let count = if row_major { rows } else { cols };
+            stride.checked_mul(count).ok_or_else(|| "uniform matrix size overflow".into())
+        }
+        Op::TypeArray => {
+            let elem = def.operands.first().and_then(id).ok_or("missing array element")?;
+            let len_id = def.operands.get(1).and_then(id).ok_or("missing array length")?;
+            let len = constants.constant(len_id, 0).and_then(|c| c.index())
+                .filter(|&n| n > 0).ok_or("non-constant uniform array length")?;
+            let stride = m.annotations.iter().find_map(|a| match a.operands.as_slice() {
+                [Operand::IdRef(t), Operand::Decoration(Decoration::ArrayStride), Operand::LiteralBit32(s)]
+                    if a.class.opcode == Op::Decorate && *t == ty => Some(*s),
+                _ => None,
+            }).filter(|&s| s > 0).ok_or("uniform array missing ArrayStride")?;
+            let esz = static_type_size(m, defs, constants, elem, matrix_stride, row_major, depth + 1)?;
+            if esz == 0 { return Err("empty array element in uniform struct".into()); }
+            stride.checked_mul(len).ok_or_else(|| "uniform array size overflow".into())
+        }
+        Op::TypeStruct => {
+            if def.operands.is_empty() { return Err("empty uniform struct".into()); }
+            let mut extent = 0u32;
+            for (idx, op) in def.operands.iter().enumerate() {
+                let mty = id(op).ok_or("invalid struct member")?;
+                let mut offset = None;
+                let mut mstride = None;
+                let mut rm = false;
+                for a in &m.annotations {
+                    if a.class.opcode != Op::MemberDecorate { continue; }
+                    match a.operands.as_slice() {
+                        [Operand::IdRef(t), Operand::LiteralBit32(mi), Operand::Decoration(Decoration::Offset), Operand::LiteralBit32(o)]
+                            if *t == ty && *mi == idx as u32 => offset = Some(*o),
+                        [Operand::IdRef(t), Operand::LiteralBit32(mi), Operand::Decoration(Decoration::MatrixStride), Operand::LiteralBit32(s)]
+                            if *t == ty && *mi == idx as u32 => mstride = Some(*s),
+                        [Operand::IdRef(t), Operand::LiteralBit32(mi), Operand::Decoration(Decoration::RowMajor)]
+                            if *t == ty && *mi == idx as u32 => rm = true,
+                        _ => {}
+                    }
+                }
+                let off = offset.ok_or("uniform struct member missing Offset")?;
+                let msz = static_type_size(m, defs, constants, mty, mstride, rm, depth + 1)?;
+                let end = off.checked_add(msz).ok_or("uniform struct member overflow")?;
+                extent = extent.max(end);
+            }
+            if extent == 0 { return Err("zero-sized uniform struct".into()); }
+            Ok(extent)
+        }
+        _ => Err(format!("unsupported type {:?} in uniform struct", def.class.opcode)),
+    }
+}
+
+/// Promote a statically-sized, read-only, Block-decorated StorageBuffer struct
+/// (e.g. Chrome ANGLE `ANGLE_userUniforms`) directly to `StorageClass::Uniform`
+/// at binding `BINDING` (641) while preserving its exact struct layout.
+fn promote_static_struct(
+    mut m: rspirv::dr::Module,
+    defs: &HashMap<u32, Instruction>,
+    root: u32,
+    block: u32,
+    limit: u32,
+) -> Result<(Vec<u8>, u32), String> {
+    let extent = {
+        let mut constants = ConstantInts::new(&m);
+        static_type_size(&m, defs, &mut constants, block, None, false, 0)?
+    };
+    if extent == 0 || extent > limit {
+        return Err("uniform struct exceeds constant-buffer range".into());
+    }
+
+    // Track every pointer derived from `root` -> its pointee type ID.
+    let mut derived: HashMap<u32, u32> = HashMap::from([(root, block)]);
+    loop {
+        let mut grew = false;
+        for i in m.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.instructions) {
+            let Some(n) = i.result_id else { continue };
+            if derived.contains_key(&n) { continue; }
+            if !i.operands.first().and_then(id).is_some_and(|v| derived.contains_key(&v)) { continue; }
+            if !matches!(i.class.opcode, Op::CopyObject | Op::AccessChain | Op::InBoundsAccessChain) { continue; }
+            let pointee = i.result_type.and_then(|t| defs.get(&t))
+                .filter(|p| p.class.opcode == Op::TypePointer
+                    && p.operands.first() == Some(&Operand::StorageClass(StorageClass::StorageBuffer)))
+                .and_then(|p| p.operands.get(1)).and_then(id)
+                .ok_or("unexpected uniform struct pointer type")?;
+            derived.insert(n, pointee);
+            grew = true;
+        }
+        if !grew { break; }
+    }
+
+    // Verify every use of every derived pointer is a safe read-only load or metadata reference.
+    let mut load_count = 0usize;
+    for i in m.all_inst_iter() {
+        for (at, operand) in i.operands.iter().enumerate() {
+            let Some(&pointee) = id(operand).and_then(|v| derived.get(&v)) else { continue };
+            match i.class.opcode {
+                Op::Name | Op::Decorate | Op::DecorateId if at == 0 => {}
+                Op::EntryPoint if at >= 3 => {}
+                Op::GroupDecorate if at >= 1 => {}
+                Op::AccessChain | Op::InBoundsAccessChain | Op::CopyObject
+                    if at == 0 && i.result_id.is_some_and(|n| derived.contains_key(&n)) => {}
+                Op::Load if at == 0 && i.result_type == Some(pointee) => {
+                    if i.operands.len() > 1 && !matches!(i.operands.get(1), Some(Operand::MemoryAccess(a)) if *a == MemoryAccess::ALIGNED) {
+                        return Err("unsupported uniform struct load memory operands".into());
+                    }
+                    load_count += 1;
+                }
+                _ => return Err(format!("uniform struct pointer escapes through {:?}", i.class.opcode)),
+            }
+        }
+    }
+    if load_count == 0 {
+        return Err("uniform struct has no supported loads".into());
+    }
+
+    let mut next = m.header.as_ref().ok_or("missing SPIR-V header")?.bound;
+    let root_position = m.types_global_values.iter().position(|i| i.result_id == Some(root))
+        .ok_or("uniform root variable missing")?;
+
+    // Find or allocate Uniform pointer type for `block` (must precede `root`).
+    let mut uniform_ptrs: HashMap<u32, u32> = HashMap::new();
+    for (pos, i) in m.types_global_values.iter().enumerate() {
+        if i.class.opcode == Op::TypePointer
+            && i.operands.first() == Some(&Operand::StorageClass(StorageClass::Uniform)) {
+            if let (Some(pid), Some(pt)) = (i.result_id, i.operands.get(1).and_then(id)) {
+                if pt != block || pos < root_position {
+                    uniform_ptrs.entry(pt).or_insert(pid);
+                }
+            }
+        }
+    }
+    let pblock = match uniform_ptrs.get(&block).copied() {
+        Some(pid) => pid,
+        None => {
+            let pid = next;
+            next = next.checked_add(1).ok_or("uniform ID space exhausted")?;
+            m.types_global_values.insert(
+                root_position,
+                inst(Op::TypePointer, None, Some(pid), vec![Operand::StorageClass(StorageClass::Uniform), Operand::IdRef(block)]),
+            );
+            uniform_ptrs.insert(block, pid);
+            pid
+        }
+    };
+
+    // Allocate Uniform pointer types for all derived AccessChain pointee types at end of global section
+    // (guaranteed after every pointee type definition and before every function).
+    let mut needed_pts: BTreeSet<u32> = derived.values().copied().collect();
+    needed_pts.remove(&block);
+    for pt in needed_pts {
+        if uniform_ptrs.contains_key(&pt) { continue; }
+        let pid = next;
+        next = next.checked_add(1).ok_or("uniform ID space exhausted")?;
+        m.types_global_values.push(
+            inst(Op::TypePointer, None, Some(pid), vec![Operand::StorageClass(StorageClass::Uniform), Operand::IdRef(pt)]),
+        );
+        uniform_ptrs.insert(pt, pid);
+    }
+
+    let v = m.types_global_values.iter_mut().find(|i| i.result_id == Some(root)).unwrap();
+    v.result_type = Some(pblock);
+    v.operands[0] = Operand::StorageClass(StorageClass::Uniform);
+
+    for i in m.functions.iter_mut().flat_map(|f| &mut f.blocks).flat_map(|b| &mut b.instructions) {
+        if let Some(&pt) = i.result_id.and_then(|n| derived.get(&n)) {
+            i.result_type = Some(uniform_ptrs[&pt]);
+        }
+    }
+
+    m.annotations.retain(|a| !(a.class.opcode == Op::Decorate
+        && a.operands.first() == Some(&Operand::IdRef(root))
+        && matches!(a.operands.get(1), Some(Operand::Decoration(Decoration::NonWritable | Decoration::Restrict | Decoration::Aliased)))));
+    for a in &mut m.annotations {
+        if a.class.opcode == Op::Decorate && a.operands.get(..2) == Some(&[Operand::IdRef(root), Operand::Decoration(Decoration::Binding)]) {
+            a.operands[2] = Operand::LiteralBit32(BINDING);
+        }
+    }
+    m.header.as_mut().unwrap().bound = next;
+    Ok((m.assemble().iter().flat_map(|w| w.to_le_bytes()).collect(), extent))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -509,5 +729,94 @@ mod tests {
     fn invalid_slots_are_refused() {
         assert!(promote(&bytes(&module(false)), 32, 65536).is_err());
         assert!(promote(&bytes(&module(false)), 8, 65536).is_err());
+    }
+
+    fn static_struct_module() -> Module {
+        // Mirrors ANGLE_userUniforms: { float3 @0, struct{float4[4]} @16, float @80, uchar[12] @84 } = 96 B.
+        let mut m = Module::default();
+        m.header = Some(ModuleHeader { magic_number: 0x07230203, version: 0x00010400,
+            generator: 0, bound: 64, reserved_word: 0 });
+        m.capabilities.push(inst(Op::Capability, None, None, vec![Operand::Capability(Capability::Shader)]));
+        m.capabilities.push(inst(Op::Capability, None, None, vec![Operand::Capability(Capability::Int8)]));
+        m.memory_model = Some(inst(Op::MemoryModel, None, None, vec![
+            Operand::AddressingModel(AddressingModel::Logical), Operand::MemoryModel(MemoryModel::GLSL450)]));
+        m.entry_points.push(inst(Op::EntryPoint, None, None, vec![
+            Operand::ExecutionModel(ExecutionModel::Vertex), Operand::IdRef(30), Operand::LiteralString("main".into()), Operand::IdRef(20)]));
+        for (target, decoration, value) in [
+            (8, Decoration::ArrayStride, Some(16)),
+            (11, Decoration::ArrayStride, Some(1)),
+            (12, Decoration::Block, None),
+            (20, Decoration::NonWritable, None),
+            (20, Decoration::DescriptorSet, Some(0)),
+            (20, Decoration::Binding, Some(19)),
+        ] {
+            let mut ops = vec![Operand::IdRef(target), Operand::Decoration(decoration)];
+            if let Some(v) = value { ops.push(Operand::LiteralBit32(v)); }
+            m.annotations.push(inst(Op::Decorate, None, None, ops));
+        }
+        for (st, idx, off) in [(9, 0, 0), (12, 0, 0), (12, 1, 16), (12, 2, 80), (12, 3, 84)] {
+            m.annotations.push(inst(Op::MemberDecorate, None, None, vec![
+                Operand::IdRef(st), Operand::LiteralBit32(idx), Operand::Decoration(Decoration::Offset), Operand::LiteralBit32(off)]));
+        }
+        m.types_global_values = vec![
+            inst(Op::TypeVoid, None, Some(1), vec![]),
+            inst(Op::TypeInt, None, Some(2), vec![Operand::LiteralBit32(32), Operand::LiteralBit32(0)]),
+            inst(Op::TypeInt, None, Some(3), vec![Operand::LiteralBit32(8), Operand::LiteralBit32(0)]),
+            inst(Op::TypeFloat, None, Some(4), vec![Operand::LiteralBit32(32)]),
+            inst(Op::TypeVector, None, Some(5), vec![Operand::IdRef(4), Operand::LiteralBit32(3)]),
+            inst(Op::TypeVector, None, Some(6), vec![Operand::IdRef(4), Operand::LiteralBit32(4)]),
+            inst(Op::Constant, Some(2), Some(7), vec![Operand::LiteralBit32(4)]),
+            inst(Op::TypeArray, None, Some(8), vec![Operand::IdRef(6), Operand::IdRef(7)]),
+            inst(Op::TypeStruct, None, Some(9), vec![Operand::IdRef(8)]),
+            inst(Op::Constant, Some(2), Some(10), vec![Operand::LiteralBit32(12)]),
+            inst(Op::TypeArray, None, Some(11), vec![Operand::IdRef(3), Operand::IdRef(10)]),
+            inst(Op::TypeStruct, None, Some(12), vec![Operand::IdRef(5), Operand::IdRef(9), Operand::IdRef(4), Operand::IdRef(11)]),
+            inst(Op::TypePointer, None, Some(13), vec![Operand::StorageClass(StorageClass::StorageBuffer), Operand::IdRef(12)]),
+            inst(Op::TypePointer, None, Some(14), vec![Operand::StorageClass(StorageClass::StorageBuffer), Operand::IdRef(6)]),
+            inst(Op::TypePointer, None, Some(15), vec![Operand::StorageClass(StorageClass::StorageBuffer), Operand::IdRef(4)]),
+            inst(Op::Constant, Some(2), Some(16), vec![Operand::LiteralBit32(0)]),
+            inst(Op::Constant, Some(2), Some(17), vec![Operand::LiteralBit32(1)]),
+            inst(Op::Constant, Some(2), Some(18), vec![Operand::LiteralBit32(2)]),
+            inst(Op::TypeFunction, None, Some(19), vec![Operand::IdRef(1)]),
+            inst(Op::Variable, Some(13), Some(20), vec![Operand::StorageClass(StorageClass::StorageBuffer)]),
+        ];
+        m.functions.push(Function {
+            def: Some(inst(Op::Function, Some(1), Some(30), vec![Operand::FunctionControl(FunctionControl::NONE), Operand::IdRef(19)])),
+            end: Some(inst(Op::FunctionEnd, None, None, vec![])), parameters: vec![],
+            blocks: vec![Block { label: Some(inst(Op::Label, None, Some(31), vec![])), instructions: vec![
+                inst(Op::InBoundsAccessChain, Some(14), Some(32), vec![Operand::IdRef(20), Operand::IdRef(17), Operand::IdRef(16), Operand::IdRef(17)]),
+                inst(Op::Load, Some(6), Some(33), vec![Operand::IdRef(32)]),
+                inst(Op::InBoundsAccessChain, Some(15), Some(34), vec![Operand::IdRef(20), Operand::IdRef(18)]),
+                inst(Op::Load, Some(4), Some(35), vec![Operand::IdRef(34)]),
+                inst(Op::Return, None, None, vec![]),
+            ] }],
+        });
+        m
+    }
+
+    #[test]
+    fn static_struct_promotes_nested_vectors_and_arrays() {
+        let (output, extent) = promote(&bytes(&static_struct_module()), 19, 65536).unwrap();
+        assert_eq!(extent, 96);
+        let m = rspirv::dr::load_bytes(output).unwrap();
+        let var = m.types_global_values.iter().find(|i| i.result_id == Some(20)).unwrap();
+        assert_eq!(var.operands[0], Operand::StorageClass(StorageClass::Uniform));
+        assert!(m.annotations.iter().any(|i| i.operands == [
+            Operand::IdRef(20), Operand::Decoration(Decoration::Binding), Operand::LiteralBit32(BINDING)]));
+        assert!(!m.annotations.iter().any(|i| i.operands == [
+            Operand::IdRef(20), Operand::Decoration(Decoration::NonWritable)]));
+        for ac_id in [32u32, 34u32] {
+            let ac = m.functions[0].blocks[0].instructions.iter().find(|i| i.result_id == Some(ac_id)).unwrap();
+            let pty = m.types_global_values.iter().find(|i| i.result_id == ac.result_type).unwrap();
+            assert_eq!(pty.operands[0], Operand::StorageClass(StorageClass::Uniform));
+        }
+    }
+
+    #[test]
+    fn static_struct_rejects_store_and_short_limit() {
+        let mut m = static_struct_module();
+        m.functions[0].blocks[0].instructions.insert(2, inst(Op::Store, None, None, vec![Operand::IdRef(32), Operand::IdRef(33)]));
+        assert!(promote(&bytes(&m), 19, 65536).unwrap_err().contains("Store"));
+        assert!(promote(&bytes(&static_struct_module()), 19, 64).unwrap_err().contains("range"));
     }
 }
