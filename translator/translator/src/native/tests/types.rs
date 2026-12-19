@@ -3281,6 +3281,40 @@ merge:
 }
 
 #[test]
+fn native_phi_incoming_half_qnan_and_inf_constants() {
+    // macOS 26 Tahoe QuartzCore (air64_v28) emits `splat (half +qnan)` in
+    // `fixed_vert_lph_gen` / `fixed_frag_lph_cph` / `fixed_frag_lph_cpf` and
+    // `phi half [ +inf, ... ]` in `brim_jump_lph`.
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.3"
+define <4 x half> @merge_half_vec(i1 %choose, <4 x half> %a) {
+entry:
+  br i1 %choose, label %left, label %right
+left:
+  br label %merge
+right:
+  br label %merge
+merge:
+  %v = phi <4 x half> [ %a, %left ], [ splat (half +qnan), %right ]
+  %s = phi half [ +inf, %left ], [ -inf, %right ]
+  %r = insertelement <4 x half> %v, half %s, i32 0
+  ret <4 x half> %r
+}
+"#;
+    let spv = emit_vulkan_spirv(ll).expect("half +qnan/+inf/-inf must emit cleanly");
+    let module = load_bytes(&spv).expect("load native spv");
+    let has_half_bits = |want: u32| {
+        module.types_global_values.iter().any(|inst| {
+            inst.class.opcode == Op::Constant
+                && matches!(inst.operands.as_slice(), [Operand::LiteralBit32(v)] if *v == want)
+        })
+    };
+    assert!(has_half_bits(0x7e00), "expected f16 +qnan (0x7e00)");
+    assert!(has_half_bits(0x7c00), "expected f16 +inf (0x7c00)");
+    assert!(has_half_bits(0xfc00), "expected f16 -inf (0xfc00)");
+}
+
+#[test]
 fn native_typed_and_opaque_pointer_spellings_translate_identically() {
     const METADATA: &str = r#"
 !air.kernel = !{!0}

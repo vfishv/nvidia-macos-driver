@@ -117,3 +117,74 @@ fn the_same_float3_in_a_16_byte_stride_steps_four_words_and_is_a_different_modul
     assert!(asm.contains("OpIMul") && asm.contains("  4\n"), "a 16-byte stride steps four words per element:\n{asm}");
     spirv_val(&padded);
 }
+
+fn one_half3(ll: &str, stride: u32) -> Result<Vec<u8>, String> {
+    let mut s = KernelStageIn::default();
+    s.attributes[0] = Some(StageInAttribute { attribute: 0, buffer_index: 1, offset: 0, format: StageInFormat::Half3 });
+    s.layouts[0] = Some(StageInLayout { buffer_index: 1, stride, step: StageInStep::GridX, rate: 1 });
+    translate_native_no_retry_constructed_with_options(
+        ll,
+        Stage::Kernel,
+        TransformOptions { kernel_stage_in: s, ..TransformOptions::default() },
+    )
+}
+
+#[test]
+fn one_half3_in_an_8_byte_stride_unpacks_three_lanes_from_two_words() {
+    let spv = one_half3(ONE_FLOAT3, 8).unwrap_or_else(|e| panic!("Half3 stride=8 must translate: {e}"));
+    let asm = disassemble(&spv).expect("disassemble");
+    assert_eq!(asm.matches("OpTypeRuntimeArray").count(), 2, "{asm}");
+    assert!(asm.contains("OpIMul") && asm.contains("  2\n"), "an 8-byte stride steps two words per element:\n{asm}");
+    assert_eq!(asm.matches("UnpackHalf2x16").count(), 2, "two 32-bit words unpacked for 6-byte Half3:\n{asm}");
+    // Only 3 lanes are extracted from the two UnpackHalf2x16 pairs (plus 1 GlobalInvocationId.x + 3 stores).
+    let unpack_ids: Vec<&str> = asm
+        .lines()
+        .filter(|l| l.contains("UnpackHalf2x16"))
+        .filter_map(|l| l.split_whitespace().next())
+        .collect();
+    assert_eq!(unpack_ids.len(), 2, "{asm}");
+    let extracted_from_unpack: usize = asm
+        .lines()
+        .filter(|l| l.contains("OpCompositeExtract") && unpack_ids.iter().any(|id| l.contains(id)))
+        .count();
+    assert_eq!(extracted_from_unpack, 3, "Half3 must drop the padding upper 16 bits of word 1:\n{asm}");
+    spirv_val(&spv);
+}
+
+#[test]
+fn one_half3_into_float4_fills_fourth_lane_with_one_not_padding() {
+    // Modify the fixture so the [[stage_in]] parameter is float4 instead of float3.
+    let float4_ll = ONE_FLOAT3
+        .replace("<3 x float>", "<4 x float>")
+        .replace("!\"float3\"", "!\"float4\"")
+        .replace(
+            "  ret void\n",
+            "  %11 = getelementptr inbounds [3 x float], ptr addrspace(1) %1, i64 %4, i64 2\n  %12 = extractelement <4 x float> %0, i64 3\n  store float %12, ptr addrspace(1) %11, align 4\n  ret void\n",
+        );
+    let spv = one_half3(&float4_ll, 8).unwrap_or_else(|e| panic!("Half3->float4 stride=8 must translate: {e}"));
+    let asm = disassemble(&spv).expect("disassemble");
+    let unpack_ids: Vec<&str> = asm
+        .lines()
+        .filter(|l| l.contains("UnpackHalf2x16"))
+        .filter_map(|l| l.split_whitespace().next())
+        .collect();
+    assert_eq!(unpack_ids.len(), 2, "{asm}");
+    let extracted_from_unpack: usize = asm
+        .lines()
+        .filter(|l| l.contains("OpCompositeExtract") && unpack_ids.iter().any(|id| l.contains(id)))
+        .count();
+    assert_eq!(extracted_from_unpack, 3, "Half3->float4 must not extract lane 1 of word 1:\n{asm}");
+    assert!(
+        asm.lines().any(|l| l.contains("OpConstant") && l.trim_end().ends_with("  1")),
+        "Half3->float4 must synthesize 1.0f for lane 3:\n{asm}"
+    );
+    spirv_val(&spv);
+}
+
+#[test]
+fn one_half3_in_a_4_byte_stride_is_refused() {
+    match one_half3(ONE_FLOAT3, 4) {
+        Ok(spv) => panic!("a 4-byte stride for 6-byte Half3 translated ({} bytes)", spv.len()),
+        Err(e) => assert!(e.contains("exceeds stride"), "{e}"),
+    }
+}

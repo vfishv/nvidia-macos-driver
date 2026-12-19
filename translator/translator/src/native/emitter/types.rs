@@ -1,5 +1,5 @@
 use super::*;
-use crate::float16::f32_to_f16_bits;
+use crate::float16::{f32_bits_to_f16_bits, f32_to_f16_bits};
 
 impl Emitter {
     fn storage_type(ty: &LlType) -> LlType {
@@ -541,6 +541,18 @@ impl Emitter {
             },
             LlValue::Float32Bits(bits) => match self.resolve_type(ty)? {
                 LlType::Float => self.const_float32_bits(*bits),
+                LlType::Half => self.const_float16_bits(f32_bits_to_f16_bits(*bits)),
+                LlType::BFloat => {
+                    let hi = (*bits >> 16) as u16;
+                    let is_nan =
+                        (*bits & 0x7f80_0000) == 0x7f80_0000 && (*bits & 0x007f_ffff) != 0;
+                    let bf = if is_nan && (hi & 0x007f) == 0 {
+                        hi | 1
+                    } else {
+                        hi
+                    };
+                    self.const_int(16, bf as u64)
+                }
                 other => Err(format!(
                     "native emitter: float32 bit literal f0x{bits:08x} used as non-float type {other:?}"
                 )),

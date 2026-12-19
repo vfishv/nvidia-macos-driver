@@ -655,6 +655,14 @@ pub(super) fn build_stage_input(
                     attribute.attribute, attribute.offset, layout.stride
                 ));
             }
+            // Reading whole 32-bit words requires every word touched by the attribute to stay inside the stride
+            // (for 6-byte Half3 with 4-byte-aligned offset and stride, offset + 6 <= stride guarantees offset + 8 <= stride).
+            if attribute.offset.saturating_add(attribute.format.bytes()) > layout.stride {
+                return Err(format!(
+                    "kernel stage_in attribute {} ({:?}, {} bytes) at offset {} exceeds stride {}",
+                    attribute.attribute, attribute.format, attribute.format.bytes(), attribute.offset, layout.stride
+                ));
+            }
             let var = match stage_in_buffer_vars.get(&attribute.buffer_index) {
                 Some(var) => *var,
                 None => {
@@ -947,7 +955,17 @@ pub(super) fn build_stage_input(
             // variable. One `[N x sampler]` variable at the first binding compiled, but on NVK its
             // element 1 read past that count-1 binding and sampled with the wrong sampler (GPU
             // probe 10-28: linear sampler in slot 1 returned the nearest result).
-            let array_count = declared_count.filter(|count| *count > 1);
+            //
+            // `array<sampler, 1>` (e.g. ANGLE/Three.js `directionalShadowMap[1]`) reports
+            // `air.location_index` count 1 (so `declared_count` is `None`), yet still arrives
+            // byval as `[1 x ptr addrspace(2)]` and is read through GEP+load rather than as a
+            // bare sampler value.
+            let llvm_array_count = ptr_pointee(&defs, *pty)
+                .and_then(|pointee| array_type(&defs, pointee))
+                .map(|(_, length)| length);
+            let array_count = declared_count
+                .filter(|count| *count > 1)
+                .or_else(|| llvm_array_count.map(|_| 1));
             if let Some(count) = array_count {
                 let pointee = ptr_pointee(&defs, *pty).ok_or_else(|| {
                     format!("sampler array parameter {pid} type {pty} is not a pointer")

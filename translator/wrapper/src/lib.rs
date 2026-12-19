@@ -107,7 +107,7 @@ pub extern "C" fn nvmtl_translate_set_kernel_stage_in(words: *const u32, count: 
     for i in 0..na as usize {
         let Some(&[attribute, buffer_index, offset, fmt]) = take(4) else { return 0 };
         let format = match fmt {
-            9 => F::UChar4Normalized, 25 => F::Half2, 27 => F::Half4,
+            9 => F::UChar4Normalized, 25 => F::Half2, 26 => F::Half3, 27 => F::Half4,
             28 => F::Float, 29 => F::Float2, 30 => F::Float3, 31 => F::Float4,
             32 => F::Int, 33 => F::Int2, 34 => F::Int3, 35 => F::Int4,
             36 => F::UInt, 37 => F::UInt2, 38 => F::UInt3, 39 => F::UInt4,
@@ -1173,10 +1173,28 @@ mod stage_in_tests {
     }
 
     #[test]
+    fn a_half3_stage_input_layout_is_accepted_and_applied() {
+        // SceneKit SCNMTLMorphDeformer (loginwindow Memoji): one Half3 (26) attribute at offset 0 of buffer 1,
+        // stepping by thread x with an 8-byte stride (sizeof(half3) == 8).
+        let words = [1u32, 0, 1, 0, 26, 1, 1, 8, 5, 1];
+        assert_eq!(nvmtl_translate_set_kernel_stage_in(words.as_ptr(), words.len() as u32), 1);
+        let o = apply_tg(Default::default());
+        let (attribute, layout) = o.kernel_stage_in.attribute(0).expect("attribute 0 is described");
+        assert_eq!(
+            (attribute.buffer_index, attribute.offset, attribute.format),
+            (1, 0, metal2vulkan::passes::StageInFormat::Half3)
+        );
+        assert_eq!(layout.stride, 8);
+        assert_eq!(nvmtl_translate_set_kernel_stage_in(std::ptr::null(), 0), 1);
+        assert!(apply_tg(Default::default()).kernel_stage_in.is_empty());
+    }
+
+    #[test]
     fn a_truncated_or_unsupported_stage_input_layout_is_refused_and_leaves_nothing_set() {
         let truncated = [1u32, 0, 1, 0];
         assert_eq!(nvmtl_translate_set_kernel_stage_in(truncated.as_ptr(), 4), 0);
-        let unsupported_format = [1u32, 0, 1, 0, 26, 0];
+        // MTLAttributeFormatHalf (53, 2-byte scalar) is still unsupported
+        let unsupported_format = [1u32, 0, 1, 0, 53, 0];
         assert_eq!(nvmtl_translate_set_kernel_stage_in(unsupported_format.as_ptr(), 6), 0);
         let indexed_step = [1u32, 0, 1, 0, 30, 1, 1, 12, 7, 1];
         assert_eq!(nvmtl_translate_set_kernel_stage_in(indexed_step.as_ptr(), 10), 0);

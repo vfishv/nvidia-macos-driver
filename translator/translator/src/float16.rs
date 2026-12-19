@@ -1,5 +1,8 @@
 pub(crate) fn f32_to_f16_bits(value: f32) -> u16 {
-    let bits = value.to_bits();
+    f32_bits_to_f16_bits(value.to_bits())
+}
+
+pub(crate) fn f32_bits_to_f16_bits(bits: u32) -> u16 {
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exponent = ((bits >> 23) & 0xff) as i32;
     let significand = bits & 0x007f_ffff;

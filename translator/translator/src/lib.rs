@@ -954,8 +954,21 @@ fn translate_native_no_retry_constructed_once(
         }
     };
     // the inline retry builds its buffers raw first: on Blender Eevee's deferred light shader the typed construction of
-    // the inlined module validated and rendered black, the raw one lit the scene as the reference GPU does
-    if raw_buffers_first_on() {
+    // the inlined module validated and rendered black, the raw one lit the scene as the reference GPU does.
+    // However, when `primary` already used the BDA device-address model (PhysicalStorageBufferAddresses), all device
+    // buffers were already built raw with 64-bit BDA loads; overriding it with non-BDA `construct_raw()` strips BDA and
+    // silently replaces 64-bit UBO pointers inside MoltenVK argument buffers with OpConstantNull (rendering Godot 4 gray).
+    let primary_used_bda = primary.as_ref().is_ok_and(|finished| {
+        finished.module.capabilities.iter().any(|inst| {
+            matches!(
+                inst.operands.first(),
+                Some(crate::spirv_operand::Operand::Capability(
+                    spirv::Capability::PhysicalStorageBufferAddresses
+                ))
+            )
+        })
+    });
+    if raw_buffers_first_on() && !primary_used_bda {
         if let Ok(finished) = rc.construct_raw() {
             return Ok(finished.bytes);
         }
@@ -1947,5 +1960,48 @@ mod helper_inline_retry_tests {
         let first: Result<u8, String> = Err("ray query: the acceleration structure operand %1 has no definition".into());
         let out = ray_query_inline_retry("define void @k() {\n  ret void\n}\n", first, |_| Ok(1));
         assert!(out.is_err(), "nothing to inline: no second attempt");
+    }
+
+    #[test]
+    fn argument_buffer_sampler_retry_preserves_primary_bda_ubo_loads() {
+        // Mirrors MoltenVK 1.4.1 Metal argument buffers (`spvDescriptorSet0`) carrying a 64-bit UBO
+        // pointer (`constant CanvasData*`, addrspace(2)) alongside argument-buffer samplers. Under
+        // `with_argument_buffer_samplers`, `raw_buffers_first_on()` must NOT override a `primary`
+        // result that already used PhysicalStorageBufferAddresses, or the UBO load degrades to 0.0.
+        let ll = r#"
+define void @k(ptr addrspace(1) %out, ptr addrspace(2) %argbuf) {
+entry:
+  %ubo_slot = getelementptr inbounds i8, ptr addrspace(2) %argbuf, i64 8
+  %ubo = load ptr addrspace(2), ptr addrspace(2) %ubo_slot, align 8
+  %mod_ptr = getelementptr inbounds i8, ptr addrspace(2) %ubo, i64 192
+  %val = load float, ptr addrspace(2) %mod_ptr, align 4
+  store float %val, ptr addrspace(1) %out, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.buffer", !"air.buffer_size", i32 16, !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"spvDescriptorSet0", !"air.arg_name", !"argbuf"}
+"#;
+        let spv = super::with_argument_buffer_samplers(|| {
+            super::translate_native_no_retry_constructed_with_options(
+                ll,
+                crate::passes::Stage::Kernel,
+                crate::passes::TransformOptions::default(),
+            )
+        })
+        .expect("argument-buffer sampler retry must preserve primary BDA emission");
+        let asm = super::disassemble(&spv).expect("disassemble");
+        assert!(
+            asm.contains("PhysicalStorageBuffer64"),
+            "retry must keep PhysicalStorageBuffer64 rather than stripping BDA via construct_raw:\n{asm}"
+        );
+        assert!(
+            asm.contains("OpConvertUToPtr"),
+            "retry must dereference the 64-bit UBO pointer rather than emitting OpConstantNull:\n{asm}"
+        );
     }
 }

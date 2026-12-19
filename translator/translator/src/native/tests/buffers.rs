@@ -1029,6 +1029,96 @@ declare void @air.gather_depth_probe(ptr addrspace(1))
 }
 
 #[test]
+fn native_cloned_cfg_block_keeps_opaque_texture_and_sampler_lowering() {
+    // Cross-arm CFG forces `structured_plan` / `clone_crossarm` to duplicate `%shared` and
+    // rename its SSA values (`%tex`, `%smp`). With BDA active (from the UBO pointer load),
+    // the emitter must derive `opaque_resource_pointers` and `opaque_sampler_pointers` from
+    // the finalized post-cloning TIR; otherwise the cloned texture load falls into BDA pointer
+    // lowering (leaving the texture id undefined in OpSampledImage) and the cloned sampler
+    // load becomes a 64-bit BDA pointer dereference.
+    let ll = r#"
+%struct.Args = type { ptr addrspace(2), ptr addrspace(2), %"struct.metal::depth2d" }
+%"struct.metal::depth2d" = type { ptr addrspace(1) }
+
+define void @k(ptr addrspace(1) %out, ptr addrspace(2) %args, ptr addrspace(2) %flags_buf) {
+entry:
+  %flags = load i32, ptr addrspace(2) %flags_buf, align 4
+  %ubo_slot = getelementptr inbounds %struct.Args, ptr addrspace(2) %args, i64 0, i32 0
+  %ubo = load ptr addrspace(2), ptr addrspace(2) %ubo_slot, align 8
+  %bias = load float, ptr addrspace(2) %ubo, align 4
+  %c0 = icmp ne i32 %flags, 0
+  br i1 %c0, label %arm_a, label %arm_b
+
+arm_a:
+  %a_bit = and i32 %flags, 2
+  %c1 = icmp ne i32 %a_bit, 0
+  br i1 %c1, label %shared, label %exit
+
+arm_b:
+  %b_bit = and i32 %flags, 4
+  %c2 = icmp ne i32 %b_bit, 0
+  br i1 %c2, label %shared, label %other
+
+other:
+  br label %exit
+
+shared:
+  %smp_slot = getelementptr inbounds %struct.Args, ptr addrspace(2) %args, i64 0, i32 1
+  %smp = load ptr addrspace(2), ptr addrspace(2) %smp_slot, align 8
+  %tex_slot = getelementptr inbounds %struct.Args, ptr addrspace(2) %args, i64 0, i32 2, i32 0
+  %tex = load ptr addrspace(1), ptr addrspace(2) %tex_slot, align 8
+  %res = call { float, i8 } @air.sample_compare_depth_2d.f32(ptr addrspace(1) %tex, ptr addrspace(2) %smp, i32 1, <2 x float> zeroinitializer, float %bias, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.000000e+00, float 0.000000e+00, i32 0)
+  %s = extractvalue { float, i8 } %res, 0
+  br label %exit
+
+exit:
+  %val = phi float [ 0.000000e+00, %arm_a ], [ 1.000000e+00, %other ], [ %s, %shared ]
+  store float %val, ptr addrspace(1) %out, align 4
+  ret void
+}
+
+declare { float, i8 } @air.sample_compare_depth_2d.f32(ptr addrspace(1), ptr addrspace(2), i32, <2 x float>, float, i1, <2 x i32>, i1, float, float, i32)
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.indirect_buffer", !"air.buffer_size", i32 24, !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !6, !"air.arg_type_size", i32 24, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"Args", !"air.arg_name", !"args"}
+!5 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"flags_buf"}
+!6 = !{i32 0, i32 8, i32 0, !"float", !"ubo", !"air.indirect_argument", !7, i32 8, i32 8, i32 0, !"sampler", !"smp", !"air.indirect_argument", !8, i32 16, i32 8, i32 0, !"depth2d<float, sample>", !"tex", !"air.indirect_argument", !9}
+!7 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"ubo"}
+!8 = !{i32 1, !"air.sampler", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"smp"}
+!9 = !{i32 2, !"air.texture", !"air.location_index", i32 2, i32 1, !"air.sample", !"air.arg_type_name", !"depth2d<float, sample>", !"air.arg_name", !"tex"}
+"#;
+    let spv = crate::with_argument_buffer_samplers(|| {
+        crate::translate_native_no_retry_constructed_with_options(
+            ll,
+            crate::passes::Stage::Kernel,
+            crate::passes::TransformOptions::default(),
+        )
+    })
+    .expect("cloned CFG block with argument-buffer texture & sampler must translate cleanly");
+    let asm = crate::disassemble(&spv).expect("disassemble");
+    assert!(
+        asm.contains("PhysicalStorageBuffer64"),
+        "must preserve BDA for the UBO pointer load:\n{asm}"
+    );
+    let sampled_images = asm.matches("OpSampledImage").count();
+    assert!(
+        sampled_images >= 2,
+        "expected cross-arm cloning to emit >=2 OpSampledImage sites, got {sampled_images}:\n{asm}"
+    );
+    // Only the UBO pointer load should use OpConvertUToPtr (1 site); a missed sampler clone
+    // would add a bogus OpConvertUToPtr dereferencing the sampler resource id.
+    let utoptr_count = asm.matches("OpConvertUToPtr").count();
+    assert_eq!(
+        utoptr_count, 1,
+        "expected exactly 1 OpConvertUToPtr (UBO only), got {utoptr_count}:\n{asm}"
+    );
+}
+
+#[test]
 fn native_device_address_model_constructs_dynamic_raw_helper_cursor_physically() {
     let ll = r#"
 %Container = type { i32 }

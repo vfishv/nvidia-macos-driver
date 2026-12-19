@@ -92,7 +92,7 @@ pub(super) struct Emitter {
     bda_pointer_addresses: HashMap<Word, Word>,
     bda_aggregate_addresses: HashMap<String, HashMap<Vec<u32>, Word>>,
     aggregate_pointer_values: HashMap<String, HashMap<Vec<u32>, TypedValue>>,
-    opaque_resource_pointer_values: HashMap<String, HashSet<String>>,
+    opaque_resource_params: HashSet<(String, usize)>,
     opaque_resource_pointers: HashSet<String>,
     opaque_sampler_pointers: HashSet<String>,
     opaque_resource_ids: HashSet<Word>,
@@ -330,8 +330,7 @@ impl Emitter {
         ir.fold_static_initializer_constants();
         ir.prune_unreachable_function_bodies();
         ir.inline_ordinary_leaf_helpers();
-        let opaque_resource_pointer_values =
-            functions::opaque_resource_pointer_values_by_function(&ir);
+        let opaque_resource_params = functions::opaque_resource_params(&ir);
         let air_data_layout = ir.air_data_layout.clone();
         let mut module = Module::new();
         module.capabilities.push(Instruction::new(
@@ -404,7 +403,7 @@ impl Emitter {
             bda_pointer_addresses: HashMap::default(),
             bda_aggregate_addresses: HashMap::default(),
             aggregate_pointer_values: HashMap::default(),
-            opaque_resource_pointer_values,
+            opaque_resource_params,
             opaque_resource_pointers: HashSet::default(),
             opaque_sampler_pointers: HashSet::default(),
             opaque_resource_ids: HashSet::default(),

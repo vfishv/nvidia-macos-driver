@@ -276,3 +276,54 @@ fn three_samples_of_one_array_element_behind_a_switch_all_reach_the_sampler_and_
     }
     spirv_val(&spv);
 }
+
+#[test]
+fn a_single_element_sampler_descriptor_array_samples_element_zero() {
+    // ANGLE / Three.js single-light shadows emit `array<sampler, 1>` which arrives byval as
+    // `[1 x ptr addrspace(2)]` while `air.location_index` carries descriptor count 1.
+    let single = FIXTURE
+        .replace("[2 x ptr addrspace(2)]", "[1 x ptr addrspace(2)]")
+        .replace("i32 0, i32 1", "i32 0, i32 0")
+        .replace(
+            "!\"air.location_index\", i32 0, i32 2, !\"air.arg_type_name\", !\"array<sampler, 2>\"",
+            "!\"air.location_index\", i32 1, i32 1, !\"air.arg_type_name\", !\"array<sampler, 1>\"",
+        );
+    assert!(single.contains("array<sampler, 1>"), "fixture must carry array<sampler, 1>");
+    let spv = translate_sanitized_native(&single, Stage::Vertex, &tmp())
+        .expect("a single-element sampler descriptor array must translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    let ops = operations(&asm);
+    let sampled: Vec<&str> = ops
+        .iter()
+        .filter_map(|(_, body)| {
+            body.strip_prefix("OpImageSampleExplicitLod")?.split_whitespace().nth(1).map(bare)
+        })
+        .collect();
+    assert_eq!(sampled.len(), 1, "one explicit-lod sample:\n{asm}");
+    let slot1 = metal2vulkan::reflect::sampler_resource_binding(1).expect("sampler band");
+    assert_eq!(
+        sampler_binding_of(&asm, &ops, sampled[0]),
+        Some(slot1),
+        "array<sampler, 1> at index 1 must bind sampler slot 1:\n{asm}"
+    );
+    spirv_val(&spv);
+}
+
+#[test]
+fn a_single_element_sampler_array_whose_type_length_contradicts_location_count_fallbacks() {
+    let mismatched = FIXTURE.replace(
+        "!\"air.location_index\", i32 0, i32 2, !\"air.arg_type_name\", !\"array<sampler, 2>\"",
+        "!\"air.location_index\", i32 0, i32 1, !\"air.arg_type_name\", !\"array<sampler, 1>\"",
+    );
+    assert_ne!(mismatched, FIXTURE);
+    match translate_sanitized_native(&mismatched, Stage::Vertex, &tmp()) {
+        Ok(spv) => panic!(
+            "expected a clean FALLBACK for mismatched [2 x ptr addrspace(2)] vs count 1 ({} bytes)",
+            spv.len()
+        ),
+        Err(e) => assert!(
+            e.contains("occupies 1 sampler descriptors"),
+            "diagnostic should name declared count 1; got: {e}"
+        ),
+    }
+}
